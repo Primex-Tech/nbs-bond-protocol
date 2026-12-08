@@ -3,8 +3,8 @@
 use nbbs_oracle_consumer::Report;
 use nbbs_shared::{BiodiversityMetrics, CouponEngineError, CreditType, ReportStatus};
 use soroban_sdk::{
-    contract, contractimpl, contracttype, vec, Address, BytesN, Env, IntoVal, Symbol, TryFromVal,
-    Val, Vec,
+    contract, contractimpl, contracttype, token, vec, Address, BytesN, Env, IntoVal, Symbol,
+    TryFromVal, Val, Vec,
 };
 
 pub const FIXED_POINT: i128 = 10_000_000;
@@ -62,6 +62,7 @@ pub enum DataKey {
     /// item so a holder that already appeared in a previous batch is
     /// silently skipped and never double-paid.
     HolderDistributed(u64, u32, Address),
+    CreditToken(CreditType),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -789,6 +790,45 @@ impl CouponEngine {
                 }
                 None => unreachable!("returned above"),
             }
+
+            // Transfer SAC / SEP-41 credit tokens when configured for the claimed type(s).
+            if carbon_amt > 0 {
+                let carbon_token = match credit_type {
+                    Some(CreditType::BlueCarbon) => env
+                        .storage()
+                        .instance()
+                        .get::<DataKey, Address>(&DataKey::CreditToken(CreditType::BlueCarbon))
+                        .or_else(|| {
+                            env.storage()
+                                .instance()
+                                .get(&DataKey::CreditToken(CreditType::Carbon))
+                        }),
+                    _ => env
+                        .storage()
+                        .instance()
+                        .get(&DataKey::CreditToken(CreditType::Carbon)),
+                };
+                if let Some(tok) = carbon_token {
+                    token::Client::new(&env, &tok).transfer(
+                        &env.current_contract_address(),
+                        &caller,
+                        &carbon_amt,
+                    );
+                }
+            }
+            if bio_amt > 0 {
+                if let Some(tok) = env
+                    .storage()
+                    .instance()
+                    .get::<DataKey, Address>(&DataKey::CreditToken(CreditType::Biodiversity))
+                {
+                    token::Client::new(&env, &tok).transfer(
+                        &env.current_contract_address(),
+                        &caller,
+                        &bio_amt,
+                    );
+                }
+            }
         }
 
         match credit_type {
@@ -1052,6 +1092,42 @@ impl CouponEngine {
         );
 
         Ok(combined - amount)
+    }
+
+    /// Configure the optional SAC / SEP-41 token address minted/held by the
+    /// coupon engine for a given `CreditType` payout on `claim_credits`.
+    pub fn set_credit_token(
+        env: Env,
+        caller: Address,
+        credit_type: CreditType,
+        token: Address,
+        nonce: u64,
+    ) -> Result<(), CouponEngineError> {
+        caller.require_auth();
+        require_admin(&env, &caller)?;
+
+        let expected_nonce = get_nonce(&env, &caller);
+        if nonce != expected_nonce {
+            return Err(CouponEngineError::InvalidNonce);
+        }
+        set_nonce(&env, &caller, expected_nonce + 1);
+
+        env.storage()
+            .instance()
+            .set(&DataKey::CreditToken(credit_type), &token);
+
+        env.events().publish(
+            (Symbol::new(&env, "credit_token_set"),),
+            (credit_type, token),
+        );
+
+        Ok(())
+    }
+
+    pub fn get_credit_token(env: Env, credit_type: CreditType) -> Option<Address> {
+        env.storage()
+            .instance()
+            .get(&DataKey::CreditToken(credit_type))
     }
 }
 
@@ -3155,5 +3231,57 @@ mod test {
             a_after_batch1 + t.client.accrued_credits(&bond_id, &holder_b) + undistributed,
             total_credits
         );
+    }
+
+    #[test]
+    fn test_sac_credit_token_settlement_on_claim_credits() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let admin = Address::generate(&env);
+        let t = deploy(env, admin);
+        let holder = Address::generate(&t._env);
+        let token_admin = Address::generate(&t._env);
+
+        let sac = t._env.register_stellar_asset_contract_v2(token_admin);
+        let token_addr = sac.address();
+        let sac_admin = soroban_sdk::token::StellarAssetClient::new(&t._env, &token_addr);
+        let token_client = soroban_sdk::token::Client::new(&t._env, &token_addr);
+
+        let ce_addr = t.client.address.clone();
+        t.client.set_credit_token(&t.admin, &CreditType::Carbon, &token_addr, &0);
+        assert_eq!(
+            t.client.get_credit_token(&CreditType::Carbon),
+            Some(token_addr.clone())
+        );
+
+        let project_id = setup_project(&t._env, &t, 77);
+        let issuer = nbbs_bond_issuer::BondIssuerClient::new(&t._env, &t.issuer_id);
+        let config = make_bond_config(&t._env, &project_id);
+        let bond_id = issuer.issue_bond(&t.issuer_admin, &config, &0);
+        issuer.subscribe(&holder, &bond_id, &10_000, &0);
+        t.client.register_bond(&t.admin, &bond_id, &project_id, &1);
+
+        let report_id = submit_verified_report(
+            &t._env,
+            &t,
+            &project_id,
+            50_000,
+            BiodiversityMetrics::Absent,
+            0,
+        );
+
+        let holders = holders_with_balances(&t._env, &t, bond_id, &[&holder]);
+        t.client
+            .distribute_coupon(&t.admin, &bond_id, &0, &holders, &report_id, &2, &true);
+
+        let expected_credits = t.client.accrued_credits(&bond_id, &holder);
+        assert!(expected_credits > 0);
+        sac_admin.mint(&ce_addr, &expected_credits);
+
+        let claimed = t.client.claim_credits(&holder, &bond_id, &0);
+        assert_eq!(claimed, expected_credits);
+        assert_eq!(token_client.balance(&holder), expected_credits);
+        assert_eq!(token_client.balance(&ce_addr), 0);
     }
 }

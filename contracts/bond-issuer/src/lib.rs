@@ -1,7 +1,7 @@
 #![no_std]
 #![allow(deprecated)]
 use nbbs_shared::{BondConfig, BondError, BondStatus};
-use soroban_sdk::{contract, contractimpl, contracttype, vec, Address, Env, Symbol, Vec};
+use soroban_sdk::{contract, contractimpl, contracttype, token, vec, Address, Env, Symbol, Vec};
 
 pub const MAX_SUPPLY: i128 = 1_000_000_000_000_000_000;
 const LEDGER_CLOSE_TIME_SECS: u64 = 5;
@@ -19,6 +19,7 @@ pub enum DataKey {
     BondCount,
     BondList,
     Nonce(Address),
+    PaymentToken,
 }
 
 #[derive(Clone, Debug)]
@@ -294,6 +295,18 @@ impl BondIssuer {
 
         extend_bond_ttl(&env, bond_id, config.maturity_date);
 
+        if let Some(payment_token) = env
+            .storage()
+            .instance()
+            .get::<DataKey, Address>(&DataKey::PaymentToken)
+        {
+            token::Client::new(&env, &payment_token).transfer(
+                &investor,
+                env.current_contract_address(),
+                &amount,
+            );
+        }
+
         env.events().publish(
             (Symbol::new(&env, "subscribed"),),
             (bond_id, investor, amount),
@@ -450,6 +463,18 @@ impl BondIssuer {
             .set(&DataKey::BondState(bond_id), &state);
 
         extend_bond_ttl(&env, bond_id, config.maturity_date);
+
+        if let Some(payment_token) = env
+            .storage()
+            .instance()
+            .get::<DataKey, Address>(&DataKey::PaymentToken)
+        {
+            token::Client::new(&env, &payment_token).transfer(
+                &env.current_contract_address(),
+                &holder,
+                &amount,
+            );
+        }
 
         env.events()
             .publish((Symbol::new(&env, "redeemed"),), (bond_id, holder, amount));
@@ -656,6 +681,43 @@ impl BondIssuer {
             .publish((Symbol::new(&env, "bond_matured"),), (bond_id,));
 
         Ok(())
+    }
+
+    /// Configure the optional SAC / SEP-41 payment token used to settle
+    /// `subscribe` inflows and `redeem` principal payouts.
+    pub fn set_payment_token(
+        env: Env,
+        caller: Address,
+        token: Address,
+        nonce: u64,
+    ) -> Result<(), BondError> {
+        caller.require_auth();
+        require_admin(&env, &caller)?;
+
+        let expected_nonce: u64 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Nonce(caller.clone()))
+            .unwrap_or(0);
+        if nonce != expected_nonce {
+            return Err(BondError::InvalidNonce);
+        }
+        env.storage()
+            .persistent()
+            .set(&DataKey::Nonce(caller.clone()), &(expected_nonce + 1));
+
+        env.storage()
+            .instance()
+            .set(&DataKey::PaymentToken, &token);
+
+        env.events()
+            .publish((Symbol::new(&env, "payment_token_set"),), (token,));
+
+        Ok(())
+    }
+
+    pub fn get_payment_token(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::PaymentToken)
     }
 }
 
@@ -1795,5 +1857,50 @@ mod test {
                 prop_assert_eq!(client.total_subscribed(&bond_id), total_subscribed);
             }
         }
+    }
+
+    #[test]
+    fn test_sac_payment_token_settlement_on_subscribe_and_redeem() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let admin = Address::generate(&env);
+        let investor = Address::generate(&env);
+        let token_admin = Address::generate(&env);
+
+        let sac = env.register_stellar_asset_contract_v2(token_admin);
+        let token_addr = sac.address();
+        let sac_admin = soroban_sdk::token::StellarAssetClient::new(&env, &token_addr);
+        let token_client = soroban_sdk::token::Client::new(&env, &token_addr);
+
+        let contract_id = env.register(BondIssuer, (admin.clone(),));
+        let client = BondIssuerClient::new(&env, &contract_id);
+
+        client.set_payment_token(&admin, &token_addr, &0);
+        assert_eq!(client.get_payment_token(), Some(token_addr.clone()));
+
+        let config = BondConfig {
+            project_id: create_project_id(&env, 9),
+            face_value: 1000,
+            coupon_schedule: vec![&env, 1_000_000u64],
+            credit_type: nbbs_shared::CreditType::Carbon,
+            maturity_date: 2_000_000,
+            total_supply: 500,
+        };
+        let bond_id = client.issue_bond(&admin, &config, &1);
+
+        sac_admin.mint(&investor, &300);
+        assert_eq!(token_client.balance(&investor), 300);
+        assert_eq!(token_client.balance(&contract_id), 0);
+
+        client.subscribe(&investor, &bond_id, &200, &0);
+        assert_eq!(token_client.balance(&investor), 100);
+        assert_eq!(token_client.balance(&contract_id), 200);
+
+        env.ledger().with_mut(|li| li.timestamp = 2_000_001);
+        client.mature_bond(&admin, &bond_id, &2);
+        client.redeem(&investor, &bond_id, &200, &1);
+        assert_eq!(token_client.balance(&investor), 300);
+        assert_eq!(token_client.balance(&contract_id), 0);
     }
 }
