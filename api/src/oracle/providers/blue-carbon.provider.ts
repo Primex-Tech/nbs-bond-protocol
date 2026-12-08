@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { OracleProviderAdapter, MeasurementData } from './provider.interface';
+import { fetchOracleMeasurement } from './http-oracle.util';
 
 @Injectable()
 export class BlueCarbonProvider implements OracleProviderAdapter {
@@ -7,13 +8,11 @@ export class BlueCarbonProvider implements OracleProviderAdapter {
   readonly methodology = 'BLUE-CARBON';
 
   async fetchMeasurement(projectId: string): Promise<MeasurementData> {
-    return {
-      projectId,
-      periodStart: new Date('2025-01-01'),
-      periodEnd: new Date('2025-03-31'),
-      carbonSequesteredKg: 86000,
-      confidence: 0.8,
-      evidenceHashes: ['QmBlueCarbonMockHash789'],
-    };
+    return fetchOracleMeasurement(projectId, {
+      providerName: this.name,
+      baseUrlEnv: 'BLUE_CARBON_API_URL',
+      apiKeyEnv: 'BLUE_CARBON_API_KEY',
+      path: '/projects/:projectId/surveys/latest',
+    });
   }
 }

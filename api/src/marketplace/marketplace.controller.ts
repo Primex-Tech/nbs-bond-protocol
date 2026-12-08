@@ -4,10 +4,13 @@ import {
 } from '@nestjs/common';
 import { DexService } from './dex.service';
 import { LiquidityService } from './liquidity.service';
-import { ListBondDto } from './dto/list-bond.dto';
-import { BuyBondDto } from './dto/buy-bond.dto';
-import { DepositQuoteDto } from './dto/deposit-quote.dto';
-import { WithdrawQuoteDto } from './dto/withdraw-quote.dto';
+import { ListBondDto, PrepareListBondDto } from './dto/list-bond.dto';
+import { BuyBondDto, PrepareBuyBondDto } from './dto/buy-bond.dto';
+import { DepositQuoteDto, PrepareDepositQuoteDto } from './dto/deposit-quote.dto';
+import { WithdrawQuoteDto, PrepareWithdrawQuoteDto } from './dto/withdraw-quote.dto';
+import { CancelOrderDto } from './dto/cancel-order.dto';
+import { PreparedTransaction } from '../stellar/contract.service';
+import { AuthenticatedRequest } from '../common/interfaces/authenticated-request.interface';
 import { QuoteBalanceQueryDto } from './dto/quote-balance-query.dto';
 import {
   OrderResponse,
@@ -42,15 +45,34 @@ export class MarketplaceController {
     );
   }
 
+  @Post('list/prepare')
+  @UseGuards(JwtAuthGuard)
+  @HttpCode(HttpStatus.OK)
+  async prepareListBondTokens(
+    @Body() dto: PrepareListBondDto,
+    @Req() req: AuthenticatedRequest,
+  ): Promise<PreparedTransaction> {
+    return this.dexService.prepareListBondTokens(dto, req.user.walletAddress);
+  }
+
   @Post('list')
   @UseGuards(JwtAuthGuard)
   @HttpCode(HttpStatus.CREATED)
   async listBondTokens(
     @Body() dto: ListBondDto,
-    @Req() req: any,
+    @Req() req: AuthenticatedRequest,
   ): Promise<OrderResponse> {
-    const sellerAddress = req.headers['x-wallet-address'] as string || '';
-    return this.dexService.listBondTokens(dto, sellerAddress);
+    return this.dexService.listBondTokens(dto, req.user.walletAddress);
+  }
+
+  @Post('buy/prepare')
+  @UseGuards(JwtAuthGuard)
+  @HttpCode(HttpStatus.OK)
+  async prepareBuyBondTokens(
+    @Body() dto: PrepareBuyBondDto,
+    @Req() req: AuthenticatedRequest,
+  ): Promise<PreparedTransaction> {
+    return this.dexService.prepareBuyBondTokens(dto, req.user.walletAddress);
   }
 
   @Post('buy')
@@ -58,10 +80,9 @@ export class MarketplaceController {
   @HttpCode(HttpStatus.OK)
   async buyBondTokens(
     @Body() dto: BuyBondDto,
-    @Req() req: any,
+    @Req() req: AuthenticatedRequest,
   ): Promise<OrderResponse> {
-    const buyerAddress = req.headers['x-wallet-address'] as string || '';
-    return this.dexService.buyBondTokens(dto, buyerAddress);
+    return this.dexService.buyBondTokens(dto, req.user.walletAddress);
   }
 
   @Get('quote-balance')
@@ -81,15 +102,34 @@ export class MarketplaceController {
     return this.dexService.getQuoteBalance(address, query.asset ?? 'USDC');
   }
 
+  @Post('deposit/prepare')
+  @UseGuards(JwtAuthGuard)
+  @HttpCode(HttpStatus.OK)
+  async prepareDepositQuote(
+    @Body() dto: PrepareDepositQuoteDto,
+    @Req() req: AuthenticatedRequest,
+  ): Promise<PreparedTransaction> {
+    return this.dexService.prepareDepositQuote(dto, req.user.walletAddress);
+  }
+
   @Post('deposit')
   @UseGuards(JwtAuthGuard)
   @HttpCode(HttpStatus.OK)
   async depositQuote(
     @Body() dto: DepositQuoteDto,
-    @Req() req: any,
+    @Req() req: AuthenticatedRequest,
   ): Promise<QuoteTransactionResponse> {
-    const address = req.headers['x-wallet-address'] as string || '';
-    return this.dexService.depositQuote(dto, address);
+    return this.dexService.depositQuote(dto, req.user.walletAddress);
+  }
+
+  @Post('withdraw/prepare')
+  @UseGuards(JwtAuthGuard)
+  @HttpCode(HttpStatus.OK)
+  async prepareWithdrawQuote(
+    @Body() dto: PrepareWithdrawQuoteDto,
+    @Req() req: AuthenticatedRequest,
+  ): Promise<PreparedTransaction> {
+    return this.dexService.prepareWithdrawQuote(dto, req.user.walletAddress);
   }
 
   @Post('withdraw')
@@ -97,10 +137,19 @@ export class MarketplaceController {
   @HttpCode(HttpStatus.OK)
   async withdrawQuote(
     @Body() dto: WithdrawQuoteDto,
-    @Req() req: any,
+    @Req() req: AuthenticatedRequest,
   ): Promise<QuoteTransactionResponse> {
-    const address = req.headers['x-wallet-address'] as string || '';
-    return this.dexService.withdrawQuote(dto, address);
+    return this.dexService.withdrawQuote(dto, req.user.walletAddress);
+  }
+
+  @Post('orders/:id/cancel/prepare')
+  @UseGuards(JwtAuthGuard)
+  @HttpCode(HttpStatus.OK)
+  async prepareCancelOrder(
+    @Param('id', ParseIntPipe) id: number,
+    @Req() req: AuthenticatedRequest,
+  ): Promise<PreparedTransaction> {
+    return this.dexService.prepareCancelOrder(id, req.user.walletAddress);
   }
 
   @Delete('orders/:id')
@@ -108,10 +157,10 @@ export class MarketplaceController {
   @HttpCode(HttpStatus.NO_CONTENT)
   async cancelOrder(
     @Param('id', ParseIntPipe) id: number,
-    @Req() req: any,
+    @Body() dto: CancelOrderDto,
+    @Req() req: AuthenticatedRequest,
   ): Promise<void> {
-    const callerAddress = req.headers['x-wallet-address'] as string || '';
-    return this.dexService.cancelOrder(id, callerAddress);
+    return this.dexService.cancelOrder(id, dto, req.user.walletAddress);
   }
 
   @Get('orders/:id')

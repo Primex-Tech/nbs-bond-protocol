@@ -296,8 +296,22 @@ export class KycService implements OnModuleDestroy {
     }
 
     if (!this.provider.isConfigured()) {
-      // Dev mode without a provider: no live call is possible, behave as
-      // before and report the neutral state.
+      const devFallback = process.env.KYC_DEV_FALLBACK_STATUS?.toLowerCase();
+      if (
+        process.env.NODE_ENV === 'development' &&
+        devFallback &&
+        (Object.values(KycStatus) as string[]).includes(devFallback)
+      ) {
+        this.logger.warn(
+          `KYC provider not configured; using development fallback status "${devFallback}" for ${address}`,
+        );
+        return {
+          status: devFallback as KycStatus,
+          stale: false,
+          cachedAt: new Date().toISOString(),
+        };
+      }
+      // Without a provider or explicit dev fallback, report the neutral pending state.
       return { status: KycStatus.PENDING, stale: false, cachedAt: new Date().toISOString() };
     }
 

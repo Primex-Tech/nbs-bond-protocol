@@ -1,6 +1,15 @@
-import { IsString, IsNumber, IsPositive, IsOptional, IsEnum, Min, Max } from 'class-validator';
+import {
+  IsString,
+  IsNumber,
+  IsPositive,
+  IsOptional,
+  IsEnum,
+  IsNotEmpty,
+  Min,
+  Max,
+} from 'class-validator';
 
-export class ListBondDto {
+export class PrepareListBondDto {
   @IsNumber()
   @IsPositive()
   bondId: number;
@@ -22,8 +31,10 @@ export class ListBondDto {
   @Max(2592000)
   @IsOptional()
   expiresAfterSeconds?: number = 86400;
+}
 
-  @IsNumber()
-  @IsOptional()
-  nonce?: number;
+export class ListBondDto extends PrepareListBondDto {
+  @IsString()
+  @IsNotEmpty()
+  signedTxXdr: string;
 }

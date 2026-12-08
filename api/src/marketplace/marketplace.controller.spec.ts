@@ -17,11 +17,16 @@ describe('MarketplaceController', () => {
           provide: DexService,
           useValue: {
             listOrders: jest.fn(),
+            prepareListBondTokens: jest.fn(),
             listBondTokens: jest.fn(),
+            prepareBuyBondTokens: jest.fn(),
             buyBondTokens: jest.fn(),
             getQuoteBalance: jest.fn(),
+            prepareDepositQuote: jest.fn(),
             depositQuote: jest.fn(),
+            prepareWithdrawQuote: jest.fn(),
             withdrawQuote: jest.fn(),
+            prepareCancelOrder: jest.fn(),
             cancelOrder: jest.fn(),
             getOrder: jest.fn(),
           },
@@ -53,8 +58,8 @@ describe('MarketplaceController', () => {
   });
 
   it('listBondTokens delegates to dexService.listBondTokens', async () => {
-    const dto = { bondId: 1, amount: 10, pricePerToken: 5 };
-    const req = { headers: { 'x-wallet-address': 'GSELLER' } };
+    const dto = { bondId: 1, amount: 10, pricePerToken: 5, quoteAsset: 'USDC', signedTxXdr: 'XDR' };
+    const req = { user: { walletAddress: 'GSELLER' } } as any;
     const expected = { orderId: 1 } as any;
     dexService.listBondTokens.mockResolvedValue(expected);
 
@@ -65,8 +70,8 @@ describe('MarketplaceController', () => {
   });
 
   it('buyBondTokens delegates to dexService.buyBondTokens', async () => {
-    const dto = { orderId: 1, amount: 5 };
-    const req = { headers: { 'x-wallet-address': 'GBUYER' } };
+    const dto = { orderId: 1, amount: 5, maxPrice: 10, signedTxXdr: 'XDR' };
+    const req = { user: { walletAddress: 'GBUYER' } } as any;
     const expected = { orderId: 1 } as any;
     dexService.buyBondTokens.mockResolvedValue(expected);
 
@@ -98,8 +103,8 @@ describe('MarketplaceController', () => {
   });
 
   it('depositQuote delegates to dexService.depositQuote', async () => {
-    const dto = { amount: 50 };
-    const req = { headers: { 'x-wallet-address': 'GUSER' } };
+    const dto = { asset: 'USDC', amount: 50, signedTxXdr: 'XDR' };
+    const req = { user: { walletAddress: 'GUSER' } } as any;
     const expected = { txHash: 'tx123' } as any;
     dexService.depositQuote.mockResolvedValue(expected);
 
@@ -110,8 +115,8 @@ describe('MarketplaceController', () => {
   });
 
   it('withdrawQuote delegates to dexService.withdrawQuote', async () => {
-    const dto = { amount: 20 };
-    const req = { headers: { 'x-wallet-address': 'GUSER' } };
+    const dto = { asset: 'USDC', amount: 20, signedTxXdr: 'XDR' };
+    const req = { user: { walletAddress: 'GUSER' } } as any;
     const expected = { txHash: 'tx456' } as any;
     dexService.withdrawQuote.mockResolvedValue(expected);
 
@@ -122,12 +127,13 @@ describe('MarketplaceController', () => {
   });
 
   it('cancelOrder delegates to dexService.cancelOrder', async () => {
-    const req = { headers: { 'x-wallet-address': 'GUSER' } };
+    const dto = { signedTxXdr: 'XDR' };
+    const req = { user: { walletAddress: 'GUSER' } } as any;
     dexService.cancelOrder.mockResolvedValue(undefined);
 
-    await controller.cancelOrder(1, req);
+    await controller.cancelOrder(1, dto as any, req);
 
-    expect(dexService.cancelOrder).toHaveBeenCalledWith(1, 'GUSER');
+    expect(dexService.cancelOrder).toHaveBeenCalledWith(1, dto, 'GUSER');
   });
 
   it('getOrder delegates to dexService.getOrder', async () => {
@@ -175,10 +181,15 @@ describe('MarketplaceController guards', () => {
   const GUARDS_METADATA = '__guards__';
 
   it.each([
+    'prepareListBondTokens',
     'listBondTokens',
+    'prepareBuyBondTokens',
     'buyBondTokens',
+    'prepareDepositQuote',
     'depositQuote',
+    'prepareWithdrawQuote',
     'withdrawQuote',
+    'prepareCancelOrder',
     'cancelOrder',
   ] as const)('guards %s with JWT authentication', (handler) => {
     const guards: unknown[] = Reflect.getMetadata(

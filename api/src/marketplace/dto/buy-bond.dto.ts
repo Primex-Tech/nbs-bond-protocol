@@ -1,6 +1,6 @@
-import { IsNumber, IsPositive, IsOptional } from 'class-validator';
+import { IsNumber, IsPositive, IsString, IsNotEmpty } from 'class-validator';
 
-export class BuyBondDto {
+export class PrepareBuyBondDto {
   @IsNumber()
   @IsPositive()
   orderId: number;
@@ -12,8 +12,10 @@ export class BuyBondDto {
   @IsNumber()
   @IsPositive()
   maxPrice: number;
+}
 
-  @IsNumber()
-  @IsOptional()
-  nonce?: number;
+export class BuyBondDto extends PrepareBuyBondDto {
+  @IsString()
+  @IsNotEmpty()
+  signedTxXdr: string;
 }

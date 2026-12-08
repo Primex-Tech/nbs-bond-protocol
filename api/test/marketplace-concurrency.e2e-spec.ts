@@ -3,13 +3,13 @@ import { DexService } from '../src/marketplace/dex.service';
 import { ContractService } from '../src/stellar/contract.service';
 import { StellarService } from '../src/stellar/stellar.service';
 import { NonceService } from '../src/common/services/nonce.service';
-import { DepositQuoteDto } from '../src/marketplace/dto/deposit-quote.dto';
+import { PrepareDepositQuoteDto } from '../src/marketplace/dto/deposit-quote.dto';
 import { nativeToScVal } from '@stellar/stellar-sdk';
 
 describe('Marketplace Concurrency (e2e)', () => {
   let dexService: DexService;
   
-  const invokeContractMethodMock = jest.fn();
+  const prepareTransactionMock = jest.fn();
   const simulateCallMock = jest.fn();
   const nonceNextMock = jest.fn();
 
@@ -31,7 +31,7 @@ describe('Marketplace Concurrency (e2e)', () => {
         {
           provide: ContractService,
           useValue: {
-            invokeContractMethod: invokeContractMethodMock,
+            prepareTransaction: prepareTransactionMock,
             simulateCall: simulateCallMock,
           },
         },
@@ -76,8 +76,8 @@ describe('Marketplace Concurrency (e2e)', () => {
     const user1 = 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF';
     const user2 = 'GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB';
 
-    const dto1: DepositQuoteDto = { asset: 'USDC', amount: 1000 };
-    const dto2: DepositQuoteDto = { asset: 'USDC', amount: 2000 };
+    const dto1: PrepareDepositQuoteDto = { asset: 'USDC', amount: 1000 };
+    const dto2: PrepareDepositQuoteDto = { asset: 'USDC', amount: 2000 };
 
     // Mock nonce generation so each user gets their own independent sequence
     nonceNextMock.mockImplementation((contract, address) => {
@@ -86,37 +86,35 @@ describe('Marketplace Concurrency (e2e)', () => {
       return Promise.resolve(0);
     });
 
-    invokeContractMethodMock.mockResolvedValue({
-      transactionHash: 'test-hash',
-      successful: true,
-    });
-
-    simulateCallMock.mockResolvedValue(nativeToScVal(BigInt(0), { type: 'i128' }));
+    prepareTransactionMock.mockImplementation(async (_c, _m, _s, _a, nonce) => ({
+      xdr: `UNSIGNED_${nonce}`,
+      nonce,
+    }));
 
     // Run concurrently
     await Promise.all([
-      dexService.depositQuote(dto1, user1),
-      dexService.depositQuote(dto2, user2),
+      dexService.prepareDepositQuote(dto1, user1),
+      dexService.prepareDepositQuote(dto2, user2),
     ]);
 
     expect(nonceNextMock).toHaveBeenCalledTimes(2);
     expect(nonceNextMock).toHaveBeenCalledWith(expect.any(String), user1);
     expect(nonceNextMock).toHaveBeenCalledWith(expect.any(String), user2);
 
-    expect(invokeContractMethodMock).toHaveBeenCalledTimes(2);
+    expect(prepareTransactionMock).toHaveBeenCalledTimes(2);
     // User 1 uses nonce 10
-    expect(invokeContractMethodMock).toHaveBeenCalledWith(
+    expect(prepareTransactionMock).toHaveBeenCalledWith(
       expect.any(String),
       'deposit_quote',
-      expect.any(String),
+      user1,
       expect.any(Array),
       10,
     );
     // User 2 uses nonce 20
-    expect(invokeContractMethodMock).toHaveBeenCalledWith(
+    expect(prepareTransactionMock).toHaveBeenCalledWith(
       expect.any(String),
       'deposit_quote',
-      expect.any(String),
+      user2,
       expect.any(Array),
       20,
     );

@@ -433,5 +433,29 @@ describe('KycService', () => {
         process.env.KYC_API_KEY = prevKey;
       }
     });
+
+    it('uses KYC_DEV_FALLBACK_STATUS in development when provider is unconfigured', async () => {
+      const prevEnv = process.env.NODE_ENV;
+      const prevFallback = process.env.KYC_DEV_FALLBACK_STATUS;
+      process.env.NODE_ENV = 'development';
+      process.env.KYC_DEV_FALLBACK_STATUS = 'verified';
+      try {
+        const redisStub = {
+          get: jest.fn().mockResolvedValue(null),
+          set: jest.fn(),
+          setEx: jest.fn(),
+          del: jest.fn(),
+          quit: jest.fn(),
+        } as any;
+        const svc = new KycService({ isConfigured: () => false } as any);
+        (svc as any).redis = redisStub;
+        const res = await svc.getStatus('GDEVUSER');
+        expect(res.status).toBe(KycStatus.VERIFIED);
+        expect(res.stale).toBe(false);
+      } finally {
+        process.env.NODE_ENV = prevEnv;
+        process.env.KYC_DEV_FALLBACK_STATUS = prevFallback;
+      }
+    });
   });
 });

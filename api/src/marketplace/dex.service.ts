@@ -6,13 +6,14 @@ import {
   Logger,
   OnModuleDestroy,
 } from '@nestjs/common';
-import { ContractService } from '../stellar/contract.service';
+import { ContractService, PreparedTransaction } from '../stellar/contract.service';
 import { StellarService } from '../stellar/stellar.service';
 import { NonceService } from '../common/services/nonce.service';
-import { ListBondDto } from './dto/list-bond.dto';
-import { BuyBondDto } from './dto/buy-bond.dto';
-import { DepositQuoteDto } from './dto/deposit-quote.dto';
-import { WithdrawQuoteDto } from './dto/withdraw-quote.dto';
+import { ListBondDto, PrepareListBondDto } from './dto/list-bond.dto';
+import { BuyBondDto, PrepareBuyBondDto } from './dto/buy-bond.dto';
+import { DepositQuoteDto, PrepareDepositQuoteDto } from './dto/deposit-quote.dto';
+import { WithdrawQuoteDto, PrepareWithdrawQuoteDto } from './dto/withdraw-quote.dto';
+import { CancelOrderDto } from './dto/cancel-order.dto';
 import {
   OrderResponse,
   OrderStatus,
@@ -134,12 +135,15 @@ export class DexService implements OnModuleDestroy {
     return code === DEX_ERROR_CODE.OrderNotFound;
   }
 
-  async listBondTokens(dto: ListBondDto, sellerAddress: string): Promise<OrderResponse> {
-    const adminSecret = this.getAdminSecret();
+  async prepareListBondTokens(
+    dto: PrepareListBondDto,
+    sellerAddress: string,
+  ): Promise<PreparedTransaction> {
     const nonce = await this.nonceService.next(DEX_ROUTER(), sellerAddress);
-
-    const { result } = await this.contractService.invokeContractMethod(
-      DEX_ROUTER(), 'list_bond_tokens', adminSecret,
+    return this.contractService.prepareTransaction(
+      DEX_ROUTER(),
+      'list_bond_tokens',
+      sellerAddress,
       [
         Address.fromString(sellerAddress).toScVal(),
         nativeToScVal(BigInt(dto.bondId), { type: 'u64' }),
@@ -150,10 +154,49 @@ export class DexService implements OnModuleDestroy {
       ],
       nonce,
     );
+  }
+
+  async listBondTokens(dto: ListBondDto, sellerAddress: string): Promise<OrderResponse> {
+    const { result } = await this.contractService.submitSignedTransaction(
+      dto.signedTxXdr,
+      DEX_ROUTER(),
+      'list_bond_tokens',
+      sellerAddress,
+    );
 
     const orderId = Number(scValToNative(result));
     await this.invalidateOrderCaches(orderId);
     return this.getOrder(orderId);
+  }
+
+  async prepareBuyBondTokens(
+    dto: PrepareBuyBondDto,
+    buyerAddress: string,
+  ): Promise<PreparedTransaction> {
+    const order = await this.getOrder(dto.orderId);
+    const proceeds = order.pricePerToken * dto.amount;
+
+    const escrowed = await this.getQuoteBalance(buyerAddress, order.quoteAsset);
+    if (escrowed.balance < proceeds) {
+      throw new BadRequestException(
+        `Insufficient escrowed ${order.quoteAsset}: required ${proceeds}, escrowed ${escrowed.balance}. ` +
+        'Call POST /marketplace/deposit before purchasing.',
+      );
+    }
+
+    const nonce = await this.nonceService.next(DEX_ROUTER(), buyerAddress);
+    return this.contractService.prepareTransaction(
+      DEX_ROUTER(),
+      'execute_purchase',
+      buyerAddress,
+      [
+        Address.fromString(buyerAddress).toScVal(),
+        nativeToScVal(BigInt(dto.orderId), { type: 'u64' }),
+        nativeToScVal(BigInt(dto.maxPrice), { type: 'i128' }),
+        nativeToScVal(BigInt(dto.amount), { type: 'i128' }),
+      ],
+      nonce,
+    );
   }
 
   async buyBondTokens(dto: BuyBondDto, buyerAddress: string): Promise<OrderResponse> {
@@ -168,28 +211,14 @@ export class DexService implements OnModuleDestroy {
       );
     }
 
-    const adminSecret = this.getAdminSecret();
-    const nonce = await this.nonceService.next(DEX_ROUTER(), buyerAddress);
-
     try {
-      // Contract signature (contracts/dex-router/src/lib.rs execute_purchase):
-      // (buyer, order_id, max_price: i128, amount: i128, nonce) — max_price comes BEFORE amount.
-      await this.contractService.invokeContractMethod(
-        DEX_ROUTER(), 'execute_purchase', adminSecret,
-        [
-          Address.fromString(buyerAddress).toScVal(),
-          nativeToScVal(BigInt(dto.orderId), { type: 'u64' }),
-          nativeToScVal(BigInt(dto.maxPrice), { type: 'i128' }),
-          nativeToScVal(BigInt(dto.amount), { type: 'i128' }),
-        ],
-        nonce,
+      await this.contractService.submitSignedTransaction(
+        dto.signedTxXdr,
+        DEX_ROUTER(),
+        'execute_purchase',
+        buyerAddress,
       );
     } catch (error) {
-      // The buy attempt consumed one API-managed nonce slot before failing.
-      // Soroban transactions are atomic, so the on-chain nonce and the escrow
-      // bookkeeping were rolled back with the frame — re-sync the nonce mirror
-      // from the chain so the buyer can simply retry the purchase instead of
-      // hitting InvalidNonce on the next attempt.
       await this.nonceService.sync(DEX_ROUTER(), buyerAddress).catch(() => undefined);
       throw this.mapDexError(error);
     }
@@ -198,17 +227,33 @@ export class DexService implements OnModuleDestroy {
     return this.getOrder(dto.orderId);
   }
 
-  async cancelOrder(orderId: number, callerAddress: string): Promise<void> {
-    const adminSecret = this.getAdminSecret();
+  async prepareCancelOrder(
+    orderId: number,
+    callerAddress: string,
+  ): Promise<PreparedTransaction> {
     const nonce = await this.nonceService.next(DEX_ROUTER(), callerAddress);
-
-    await this.contractService.invokeContractMethod(
-      DEX_ROUTER(), 'cancel_listing', adminSecret,
+    return this.contractService.prepareTransaction(
+      DEX_ROUTER(),
+      'cancel_listing',
+      callerAddress,
       [
         Address.fromString(callerAddress).toScVal(),
         nativeToScVal(BigInt(orderId), { type: 'u64' }),
       ],
       nonce,
+    );
+  }
+
+  async cancelOrder(
+    orderId: number,
+    dto: CancelOrderDto,
+    callerAddress: string,
+  ): Promise<void> {
+    await this.contractService.submitSignedTransaction(
+      dto.signedTxXdr,
+      DEX_ROUTER(),
+      'cancel_listing',
+      callerAddress,
     );
 
     await this.invalidateOrderCaches(orderId);
@@ -283,17 +328,15 @@ export class DexService implements OnModuleDestroy {
     return { address, asset, balance };
   }
 
-  async depositQuote(
-    dto: DepositQuoteDto,
+  async prepareDepositQuote(
+    dto: PrepareDepositQuoteDto,
     callerAddress: string,
-  ): Promise<QuoteTransactionResponse> {
-    const adminSecret = this.getAdminSecret();
+  ): Promise<PreparedTransaction> {
     const nonce = await this.nonceService.next(DEX_ROUTER(), callerAddress);
-
-    // Contract signature (contracts/dex-router/src/lib.rs deposit_quote):
-    // (caller, quote_asset: Symbol, amount: i128, nonce).
-    const { transactionHash } = await this.contractService.invokeContractMethod(
-      DEX_ROUTER(), 'deposit_quote', adminSecret,
+    return this.contractService.prepareTransaction(
+      DEX_ROUTER(),
+      'deposit_quote',
+      callerAddress,
       [
         Address.fromString(callerAddress).toScVal(),
         nativeToScVal(dto.asset, { type: 'symbol' }),
@@ -301,29 +344,51 @@ export class DexService implements OnModuleDestroy {
       ],
       nonce,
     );
+  }
+
+  async depositQuote(
+    dto: DepositQuoteDto,
+    callerAddress: string,
+  ): Promise<QuoteTransactionResponse> {
+    const { transactionHash } = await this.contractService.submitSignedTransaction(
+      dto.signedTxXdr,
+      DEX_ROUTER(),
+      'deposit_quote',
+      callerAddress,
+    );
 
     const { balance } = await this.getQuoteBalance(callerAddress, dto.asset);
 
     return { address: callerAddress, asset: dto.asset, amount: dto.amount, balance, transactionHash };
   }
 
-  async withdrawQuote(
-    dto: WithdrawQuoteDto,
+  async prepareWithdrawQuote(
+    dto: PrepareWithdrawQuoteDto,
     callerAddress: string,
-  ): Promise<QuoteTransactionResponse> {
-    const adminSecret = this.getAdminSecret();
+  ): Promise<PreparedTransaction> {
     const nonce = await this.nonceService.next(DEX_ROUTER(), callerAddress);
-
-    // Contract signature (contracts/dex-router/src/lib.rs withdraw_quote):
-    // (caller, quote_asset: Symbol, amount: i128, nonce).
-    const { transactionHash } = await this.contractService.invokeContractMethod(
-      DEX_ROUTER(), 'withdraw_quote', adminSecret,
+    return this.contractService.prepareTransaction(
+      DEX_ROUTER(),
+      'withdraw_quote',
+      callerAddress,
       [
         Address.fromString(callerAddress).toScVal(),
         nativeToScVal(dto.asset, { type: 'symbol' }),
         nativeToScVal(BigInt(dto.amount), { type: 'i128' }),
       ],
       nonce,
+    );
+  }
+
+  async withdrawQuote(
+    dto: WithdrawQuoteDto,
+    callerAddress: string,
+  ): Promise<QuoteTransactionResponse> {
+    const { transactionHash } = await this.contractService.submitSignedTransaction(
+      dto.signedTxXdr,
+      DEX_ROUTER(),
+      'withdraw_quote',
+      callerAddress,
     );
 
     const { balance } = await this.getQuoteBalance(callerAddress, dto.asset);
