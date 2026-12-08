@@ -691,7 +691,7 @@ Bond tokens and credit coupon tokens are standard **Stellar Assets**, making the
 - All admin keys are held in hardware security modules (HSMs)
 - Multi-sig (3-of-5) required for protocol parameter changes
 - 48-hour timelock on all contract upgrades
-- Public bug bounty program (see [Security Disclosure](#-security-disclosure))
+- Responsible vulnerability disclosure policy (see [Security Disclosure](#-security-disclosure))
 - Quarterly third-party smart contract audits
 
 ### Oracle Security
@@ -1253,9 +1253,7 @@ Instead, email **security@nbs-bond-protocol.org** with:
 - Potential impact assessment
 - (Optional) Suggested fix
 
-We operate a **bug bounty program** with rewards up to **$50,000 USDC** for critical smart contract vulnerabilities. Response time SLA: 48 hours for acknowledgement, 7 days for triage.
-
-See [SECURITY.md](./SECURITY.md) for the full disclosure policy and bounty tiers.
+See [SECURITY.md](./SECURITY.md) for the full disclosure policy.
 
 ---
 
