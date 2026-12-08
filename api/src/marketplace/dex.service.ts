@@ -5,10 +5,12 @@ import {
   HttpStatus,
   Logger,
   OnModuleDestroy,
+  Optional,
 } from '@nestjs/common';
 import { ContractService, PreparedTransaction } from '../stellar/contract.service';
 import { StellarService } from '../stellar/stellar.service';
 import { NonceService } from '../common/services/nonce.service';
+import { DatabaseService } from '../database/database.service';
 import { ListBondDto, PrepareListBondDto } from './dto/list-bond.dto';
 import { BuyBondDto, PrepareBuyBondDto } from './dto/buy-bond.dto';
 import { DepositQuoteDto, PrepareDepositQuoteDto } from './dto/deposit-quote.dto';
@@ -52,6 +54,7 @@ export class DexService implements OnModuleDestroy {
     private readonly contractService: ContractService,
     private readonly stellarService: StellarService,
     private readonly nonceService: NonceService,
+    @Optional() private readonly db?: DatabaseService,
   ) {
     this.redis = createClient({ url: process.env.REDIS_URL || 'redis://localhost:6379' });
     this.redis.connect().catch(() => {});
@@ -66,6 +69,64 @@ export class DexService implements OnModuleDestroy {
     const cacheKey = `orders:${bondId || 'all'}:${status || 'all'}:${page}:${limit}`;
     const cached = await this.redis.get(cacheKey);
     if (cached) return JSON.parse(cached);
+
+    // Prefer indexed PostgreSQL orders when available, falling back to on-chain RPC scan.
+    if (this.db?.isEnabled()) {
+      try {
+        const clauses: string[] = [];
+        const params: unknown[] = [];
+        if (bondId !== undefined) {
+          params.push(bondId);
+          clauses.push(`bond_id = $${params.length}`);
+        }
+        if (status) {
+          params.push(status);
+          clauses.push(`status = $${params.length}`);
+        }
+        const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+        const countRes = await this.db.query<{ count: string }>(
+          `SELECT COUNT(*)::text AS count FROM indexed_orders ${where}`,
+          params,
+        );
+        const total = Number(countRes.rows[0]?.count ?? 0);
+        if (total > 0) {
+          const offset = (page - 1) * limit;
+          const rowsRes = await this.db.query<Record<string, unknown>>(
+            `SELECT id, seller, bond_id, amount, price_per_token, quote_asset, status, created_at
+             FROM indexed_orders ${where}
+             ORDER BY id ASC
+             LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+            [...params, limit, offset],
+          );
+          const dbOrders: OrderResponse[] = rowsRes.rows.map((r) => ({
+            id: Number(r.id),
+            seller: String(r.seller),
+            bondId: Number(r.bond_id),
+            amount: Number(r.amount),
+            pricePerToken: Number(r.price_per_token),
+            quoteAsset: String(r.quote_asset) as QuoteAsset,
+            status: String(r.status) as OrderStatus,
+            createdAt: new Date(String(r.created_at)).toISOString(),
+          }));
+          const dbResult = {
+            data: dbOrders,
+            meta: {
+              page,
+              limit,
+              total,
+              totalPages: Math.ceil(total / limit) || 1,
+              hasMore: offset + dbOrders.length < total,
+            },
+          };
+          await this.redis.setEx(cacheKey, 30, JSON.stringify(dbResult));
+          return dbResult;
+        }
+      } catch (err) {
+        this.logger.warn(
+          `Indexed order query failed, falling back to RPC: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
 
     // Skip the first (page-1)*limit matching orders, then collect `limit` more.
     const skipCount = (page - 1) * limit;
