@@ -55,13 +55,7 @@ pub struct ProjectSummary {
 }
 
 /// Minimal registry-owned data needed to link an oracle report to a project.
-#[derive(Clone, Debug, PartialEq)]
-#[contracttype]
-pub struct ProjectLinkage {
-    pub id: u64,
-    pub metadata_ipfs_hash: BytesN<32>,
-    pub status: ProjectStatus,
-}
+pub use nbbs_shared::ProjectLinkage;
 
 fn project_id_to_bytes(env: &Env, id: u64) -> BytesN<32> {
     let mut arr = [0u8; 32];

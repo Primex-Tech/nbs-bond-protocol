@@ -1,7 +1,7 @@
 #![no_std]
 #![allow(deprecated)]
-use nbbs_oracle_consumer::Report;
-use nbbs_shared::{BiodiversityMetrics, CouponEngineError, CreditType, ReportStatus};
+pub use nbbs_shared::PeriodInfo;
+use nbbs_shared::{BiodiversityMetrics, CouponEngineError, CreditType, Report, ReportStatus};
 use soroban_sdk::{
     contract, contractimpl, contracttype, token, vec, Address, BytesN, Env, IntoVal, Symbol,
     TryFromVal, Val, Vec,
@@ -65,17 +65,7 @@ pub enum DataKey {
     CreditToken(CreditType),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[contracttype]
-pub struct PeriodInfo {
-    pub period_index: u32,
-    pub start_time: u64,
-    pub end_time: u64,
-    pub total_credits_earned: i128,
-    pub distributed: bool,
-    pub report_id: u64,
-    pub undistributed: i128,
-}
+// PeriodInfo struct moved to nbbs-shared and re-exported above.
 
 /// Persisted between batched `distribute_coupon` calls for a single period.
 /// Removed once the period is fully distributed.

@@ -3,8 +3,7 @@
 // Contract entrypoints carry the full provenance a certificate needs; the
 // generated client/args code inherits the arity, so the allow has to be crate-wide.
 #![allow(clippy::too_many_arguments)]
-use nbbs_coupon_engine::PeriodInfo;
-use nbbs_shared::{CouponEngineError, CreditError, CreditType};
+use nbbs_shared::{CouponEngineError, CreditError, CreditType, PeriodInfo};
 use soroban_sdk::{
     contract, contractimpl, contracttype, vec, Address, BytesN, Env, IntoVal, Symbol, TryFromVal,
     Val, Vec,

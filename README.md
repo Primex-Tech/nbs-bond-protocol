@@ -33,10 +33,10 @@
 - [Tech Stack](#-tech-stack)
 - [Smart Contract Design](#-smart-contract-design)
 - [Oracle & Project Performance](#-oracle--project-performance)
+- [Oracle Adapters](#-oracle-adapters)
 - [Credit Types Supported](#-credit-types-supported)
 - [Secondary Market](#-secondary-market)
 - [Security Model](#-security-model)
-- [Relationship to CarbonChain](#-relationship-to-carbonchain)
 - [Getting Started](#-getting-started)
 - [Environment Variables](#-environment-variables)
 - [Project Structure](#-project-structure)
@@ -499,6 +499,12 @@ Handles the permanent on-chain retirement of carbon and biodiversity credits. Re
 
 ---
 
+### `Governance`
+
+Implements an on-chain M-of-N multi-signature governance contract with configurable approval thresholds, execution timelock, 30-day proposal expiration (`expires_at`), and a deny-by-default `(contract, method)` execution allowlist (`DataKey::AllowedCalls`, capped at 64 entries). See [docs/governance.md](docs/governance.md) for the proposal lifecycle and allowlist model.
+
+---
+
 ## 🛰️ Oracle & Project Performance
 
 The integrity of this protocol depends entirely on the quality and trustworthiness of its ecological data. NbS Bond Protocol employs a **multi-source, multi-layer oracle architecture**:
@@ -794,6 +800,10 @@ ORACLE_CONSUMER_ADDRESS=C...
 DEX_ROUTER_ADDRESS=C...
 PROJECT_REGISTRY_ADDRESS=C...
 CREDIT_RETIREMENT_ADDRESS=C...
+GOVERNANCE_ADDRESS=C...
+GOVERNANCE_SIGNERS='["G..."]'
+GOVERNANCE_THRESHOLD=1
+GOVERNANCE_TIMELOCK_SECONDS=86400
 
 # ── IPFS / Pinata ────────────────────────────────────────────────
 IPFS_API_URL=https://api.pinata.cloud
@@ -817,6 +827,7 @@ KYC_API_KEY=your_kyc_api_key
 # ── Database ─────────────────────────────────────────────────────
 DATABASE_URL=postgresql://user:password@localhost:5432/nbs_bond
 REDIS_URL=redis://localhost:6379
+INDEXER_ENABLED=true
 
 # ── App ──────────────────────────────────────────────────────────
 PORT=3000
@@ -878,6 +889,12 @@ nbs-bond-protocol/
 │   ├── credit-retirement/
 │   │   ├── src/lib.rs
 │   │   └── Cargo.toml
+│   ├── governance/
+│   │   ├── src/lib.rs
+│   │   └── Cargo.toml
+│   ├── tests/                          # Cross-contract integration tests
+│   │   ├── src/
+│   │   └── Cargo.toml
 │   └── shared/                         # Shared types and utilities
 │       ├── src/types.rs
 │       └── src/errors.rs
@@ -911,6 +928,14 @@ nbs-bond-protocol/
 │   │   ├── stellar/
 │   │   │   ├── stellar.service.ts
 │   │   │   └── contract.service.ts
+│   │   ├── governance/
+│   │   │   ├── governance.controller.ts
+│   │   │   └── governance.service.ts
+│   │   ├── retirements/
+│   │   │   ├── retirements.controller.ts
+│   │   │   └── retirements.service.ts
+│   │   ├── database/
+│   │   ├── common/
 │   │   └── app.module.ts
 │   ├── test/
 │   └── package.json
@@ -932,6 +957,7 @@ nbs-bond-protocol/
 │   ├── verra-adapter.ts                #   Verra-compatible registry poller
 │   ├── satellite-processor.ts          #   Sentinel-2/Landsat NDVI ingestion
 │   ├── iot-aggregator.ts               #   In-situ soil sensor aggregation
+│   ├── blue-carbon-adapter.ts          #   Mangrove/seagrass/saltmarsh survey adapter
 │   ├── schemas.ts                      #   Zod input/output schemas
 │   ├── report.ts                       #   Report builder + evidence hashing
 │   ├── run.ts                          #   Run adapters against testdata fixtures
@@ -955,7 +981,9 @@ nbs-bond-protocol/
 │   ├── architecture.md
 │   ├── oracle-design.md
 │   ├── credit-methodology.md
-│   └── governance.md
+│   ├── governance.md
+│   ├── retirement-certificates.md
+│   └── runbook-degraded-providers.md
 │
 ├── .github/
 │   ├── workflows/
@@ -982,10 +1010,19 @@ nbs-bond-protocol/
 | `POST` | `/bonds` | Issue a new bond tranche |
 | `GET` | `/bonds` | List all active bond tranches |
 | `GET` | `/bonds/:id` | Get bond tranche details |
-| `POST` | `/bonds/:id/subscribe` | Subscribe to a bond tranche |
+| `POST` | `/bonds/:id/subscribe/prepare` | Build unsigned subscribe transaction for investor wallet |
+| `POST` | `/bonds/:id/subscribe` | Submit wallet-signed subscribe transaction |
 | `GET` | `/bonds/:id/holders` | List all token holders |
-| `GET` | `/bonds/:id/periods` | Coupon period history (paginated, optional `?include_report=true`) |
 | `POST` | `/bonds/:id/coupon` | Trigger coupon distribution (admin) |
+| `POST` | `/bonds/:id/claim/prepare` | Build unsigned claim transaction for session wallet |
+| `POST` | `/bonds/:id/claim` | Submit wallet-signed claim transaction |
+| `GET` | `/bonds/:id/accrued` | Query accrued credits for a holder |
+| `GET` | `/bonds/:id/undistributed` | Get undistributed coupon dust total |
+| `GET` | `/bonds/:id/periods` | Coupon period history (paginated, optional `?include_report=true`) |
+| `POST` | `/bonds/:id/sweep-undistributed` | Admin: sweep undistributed coupon dust to destination |
+| `POST` | `/bonds/:id/transfer/prepare` | Build unsigned transfer transaction for sender wallet |
+| `POST` | `/bonds/:id/transfer` | Submit wallet-signed transfer transaction |
+| `POST` | `/bonds/:id/mature` | Mature a bond tranche once maturity date has elapsed |
 
 ### Projects
 
@@ -994,6 +1031,8 @@ nbs-bond-protocol/
 | `POST` | `/projects` | Register a new NbS project |
 | `GET` | `/projects` | List all registered projects |
 | `GET` | `/projects/:id` | Get project details and oracle history |
+| `POST` | `/projects/:id/approve` | Approve a pending project (admin) |
+| `POST` | `/projects/:id/reject` | Reject a pending project (admin) |
 | `POST` | `/projects/:id/documents` | Upload project documentation to IPFS |
 
 ### Marketplace
@@ -1001,9 +1040,22 @@ nbs-bond-protocol/
 | Method | Endpoint | Description |
 |---|---|---|
 | `GET` | `/marketplace/orders` | List open DEX orders |
-| `POST` | `/marketplace/list` | List bond tokens for sale |
-| `POST` | `/marketplace/buy` | Purchase bond tokens |
+| `GET` | `/marketplace/orders/:id` | Get order details |
+| `POST` | `/marketplace/list/prepare` | Build unsigned listing transaction |
+| `POST` | `/marketplace/list` | Submit wallet-signed listing transaction |
+| `POST` | `/marketplace/buy/prepare` | Build unsigned purchase transaction |
+| `POST` | `/marketplace/buy` | Submit wallet-signed purchase transaction |
+| `POST` | `/marketplace/deposit/prepare` | Build unsigned quote-asset deposit transaction |
+| `POST` | `/marketplace/deposit` | Submit wallet-signed deposit transaction |
+| `POST` | `/marketplace/withdraw/prepare` | Build unsigned quote-asset withdrawal transaction |
+| `POST` | `/marketplace/withdraw` | Submit wallet-signed withdrawal transaction |
+| `POST` | `/marketplace/orders/:id/cancel/prepare` | Build unsigned order cancellation transaction |
+| `DELETE` | `/marketplace/orders/:id` | Submit wallet-signed order cancellation |
+| `GET` | `/marketplace/quote-balance` | Get escrowed quote balance for authenticated user |
+| `GET` | `/marketplace/balance/:address` | Get escrowed quote balance for an address |
 | `GET` | `/marketplace/prices` | Current DEX prices for all pairs |
+| `GET` | `/marketplace/prices/:bondId/best` | Best available order price for a bond |
+| `GET` | `/marketplace/prices/:bondId/slippage` | Estimate slippage for a bond order size |
 
 ### Oracle
 
@@ -1011,9 +1063,47 @@ nbs-bond-protocol/
 |---|---|---|
 | `POST` | `/oracle/reports` | Submit a measurement report (providers only) |
 | `GET` | `/oracle/reports/:projectId` | Get oracle history for a project |
-| `POST` | `/oracle/challenge/:reportId` | Challenge a submitted report |
+| `POST` | `/oracle/challenge/:reportId/prepare` | Build unsigned report challenge transaction |
+| `POST` | `/oracle/challenge/:reportId` | Submit wallet-signed challenge transaction |
 | `GET` | `/oracle/providers` | List registered oracle providers with stake and health |
 | `POST` | `/oracle/providers` | Register a new oracle provider (admin only) |
+| `GET` | `/oracle/stats/:providerAddress` | Provider stats and slash/challenge history |
+| `GET` | `/oracle/monitoring/staleness` | Per-project/provider staleness metrics |
+
+### Retirements
+
+| Method | Endpoint | Description |
+|---|---|---|
+| `POST` | `/retirements/prepare` | Build unsigned credit retirement transaction |
+| `POST` | `/retirements` | Submit wallet-signed credit retirement transaction |
+| `GET` | `/retirements/holder/:address` | List retirement records for a holder |
+| `GET` | `/retirements/bond/:bondId/holder/:address` | List retirement certificates for a holder on a bond |
+| `GET` | `/retirements/:id/certificate` | Get provenance certificate for a retirement |
+| `GET` | `/retirements/:id` | Get retirement record by ID |
+
+### Governance
+
+| Method | Endpoint | Description |
+|---|---|---|
+| `GET` | `/governance/config` | Get signers, threshold, timelock, and allowlist config |
+| `GET` | `/governance/proposals` | List governance proposals |
+| `GET` | `/governance/proposals/:id` | Get governance proposal details |
+| `POST` | `/governance/proposals/prepare` | Build unsigned proposal creation transaction |
+| `POST` | `/governance/proposals` | Submit wallet-signed proposal creation |
+| `POST` | `/governance/proposals/:id/vote/prepare` | Build unsigned vote transaction |
+| `POST` | `/governance/proposals/:id/vote` | Submit wallet-signed vote |
+| `POST` | `/governance/proposals/:id/execute/prepare` | Build unsigned proposal execution transaction |
+| `POST` | `/governance/proposals/:id/execute` | Submit wallet-signed proposal execution |
+
+### Auth & Health
+
+| Method | Endpoint | Description |
+|---|---|---|
+| `POST` | `/auth/challenge` | Request a wallet-signing authentication challenge |
+| `POST` | `/auth/verify` | Verify signed challenge and issue JWT |
+| `POST` | `/auth/refresh` | Refresh JWT session |
+| `GET` | `/auth/profile` | Get authenticated wallet profile and KYC status |
+| `GET` | `/health` | Service and dependency health check |
 
 ---
 
@@ -1127,10 +1217,29 @@ ng e2e
 ./scripts/deploy-testnet.sh
 
 # The script writes contract addresses into api/.env automatically
+# PROJECT_REGISTRY_ADDRESS=C...
 # BOND_ISSUER_ADDRESS=C...
-# COUPON_ENGINE_ADDRESS=C...
 # etc.
 ```
+
+### Deployed Contracts (Testnet)
+
+- **Network:** Stellar Testnet (`Test SDF Network ; September 2015`)
+- **Soroban RPC:** `https://soroban-testnet.stellar.org`
+- **Deployer / Admin:** [`GB3HCCAC7OJXAII3GLKM6IRFSX3O5MZDLPL3TL73EGZOKEZSFBY5RM2C`](https://stellar.expert/explorer/testnet/account/GB3HCCAC7OJXAII3GLKM6IRFSX3O5MZDLPL3TL73EGZOKEZSFBY5RM2C)
+- **Deployed:** `2026-12-08`
+
+| Contract | Env Variable | Contract ID | Explorer |
+|---|---|---|---|
+| `ProjectRegistry` | `PROJECT_REGISTRY_ADDRESS` | `CDNQLABUMQMC2C4F4IZSOTDR2CZ2O6Q4FE74Z7SYAPJTXIYFGIWB2CZH` | [Stellar Expert](https://stellar.expert/explorer/testnet/contract/CDNQLABUMQMC2C4F4IZSOTDR2CZ2O6Q4FE74Z7SYAPJTXIYFGIWB2CZH) |
+| `BondIssuer` | `BOND_ISSUER_ADDRESS` | `CAFTK64XUU44STEE4KVV4GPDNRKZ4X26EFZIUBHLYODMGNHXCZVCWHT5` | [Stellar Expert](https://stellar.expert/explorer/testnet/contract/CAFTK64XUU44STEE4KVV4GPDNRKZ4X26EFZIUBHLYODMGNHXCZVCWHT5) |
+| `OracleConsumer` | `ORACLE_CONSUMER_ADDRESS` | `CAS4DS6G46UNOBIJ5WSVTPRPJ6QWQ7ZZVUCXG57QVRQOQ6SP65SUAMTQ` | [Stellar Expert](https://stellar.expert/explorer/testnet/contract/CAS4DS6G46UNOBIJ5WSVTPRPJ6QWQ7ZZVUCXG57QVRQOQ6SP65SUAMTQ) |
+| `CouponEngine` | `COUPON_ENGINE_ADDRESS` | `CDK3624CKOMB7FOCEAIGCMFBJ5R3UHRRUYOIQLXXN7MBE5LIOTVIP56J` | [Stellar Expert](https://stellar.expert/explorer/testnet/contract/CDK3624CKOMB7FOCEAIGCMFBJ5R3UHRRUYOIQLXXN7MBE5LIOTVIP56J) |
+| `DEXRouter` | `DEX_ROUTER_ADDRESS` | `CDAWMXX5K623O3ORY4OFWRS4Y76NVWIILDS4UM5TQTG6562ZA3O2H2N2` | [Stellar Expert](https://stellar.expert/explorer/testnet/contract/CDAWMXX5K623O3ORY4OFWRS4Y76NVWIILDS4UM5TQTG6562ZA3O2H2N2) |
+| `CreditRetirement` | `CREDIT_RETIREMENT_ADDRESS` | `CCV6I3VBG3BY23ZIDRBDNG7U4UZQE5MJXZOCL2OWQB7PIT6UGTXUWQW2` | [Stellar Expert](https://stellar.expert/explorer/testnet/contract/CCV6I3VBG3BY23ZIDRBDNG7U4UZQE5MJXZOCL2OWQB7PIT6UGTXUWQW2) |
+| `Governance` | `GOVERNANCE_ADDRESS` | `CCX6GB2C5WI74X5O7BHAX7N7NNAM7RV5QA5KVTLR3OGP33DXBAKRJCK7` | [Stellar Expert](https://stellar.expert/explorer/testnet/contract/CCX6GB2C5WI74X5O7BHAX7N7NNAM7RV5QA5KVTLR3OGP33DXBAKRJCK7) |
+
+Cross-contract wiring completed on testnet: `OracleConsumer ↔ ProjectRegistry` (`set_project_registry` / `set_oracle_consumer`) and `CouponEngine ← CreditRetirement` (`register_deduct_caller`).
 
 ### Mainnet Deployment
 
@@ -1204,14 +1313,14 @@ NbS Bond Protocol takes a pragmatic approach to compliance:
 | Phase | Milestone | Status |
 |---|---|---|
 | **Phase 1** | Core smart contracts (BondIssuer, CouponEngine, ProjectRegistry, CreditRetirement) | ✅ Delivered |
-| **Phase 2** | Oracle integration & testnet deployment | 🟡 In Progress — oracle adapters (Verra, satellite, IoT) and `OracleConsumer` with staking/slashing are live in code; testnet deployment scripts ready, not yet verified on a live network |
+| **Phase 2** | Oracle integration & testnet deployment | ✅ Delivered — oracle adapters (Verra, satellite, IoT, blue carbon) and `OracleConsumer` with staking/slashing are live; all 7 contracts deployed and wired on Stellar testnet |
 | **Phase 3** | Angular frontend MVP | ✅ Delivered |
 | **Phase 4** | Stellar DEX secondary market integration (escrowed settlement via `DEXRouter`) | ✅ Delivered |
 | **Phase 5** | Third-party smart contract audit | 📋 Not started |
 | **Phase 6** | Mainnet launch with pilot reforestation bond | 📋 Not started — `deploy-mainnet.sh` scaffolded |
 | **Phase 7** | Blue carbon bond support | ✅ Delivered — `CreditType::BlueCarbon`, `BLUE-CARBON` oracle adapter, methodology docs |
 | **Phase 8** | Biodiversity credit coupon support | 🔭 Future (partial — `CreditType::Biodiversity` supported) |
-| **Phase 9** | Governance token & DAO transition | 🔭 Future (governance documented, multi-sig not on-chain) |
+| **Phase 9** | Governance token & DAO transition | 🔭 Future (partial — on-chain M-of-N multi-sig `Governance` contract with timelock and execution allowlist is delivered; governance token & full DAO transition remain future work) |
 | **Phase 10** | Multi-chain bridge for credit portability | 🔭 Future |
 
 ---

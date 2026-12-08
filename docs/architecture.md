@@ -80,7 +80,25 @@ pub fn get_retirement_certificate(...)
 pub fn get_bond_retirements(...)
 pub fn get_bond_certificates(...)
 pub fn extend_retirement_ttl(...)
-pub fn get_retired_balance(...)
+pub fn get_total_retired(...)
+```
+
+### Governance
+```rust
+// Public functions
+pub fn propose(...)
+pub fn vote_approve(...)
+pub fn vote_veto(...)
+pub fn execute(...)
+pub fn cancel(...)
+pub fn set_allowed_calls(...)
+pub fn get_proposal(...)
+pub fn get_vote(...)
+pub fn get_allowed_calls(...)
+pub fn is_call_allowed(...)
+pub fn get_signers(...)
+pub fn get_threshold(...)
+pub fn get_timelock(...)
 ```
 
 ## Storage Layout
@@ -102,6 +120,9 @@ pub fn get_retired_balance(...)
 | CreditRetirement | BondHolderRetirements(bond_id, holder) | Vec<u64> | Certificate index by bond and holder (persistent) |
 | CreditRetirement | HolderRetirements(holder) | Vec<u64> | All retirement ids for a holder (persistent) |
 | CreditRetirement | RetiredPerBond(bond_id, holder) | i128 | Credits already retired against a bond (persistent) |
+| Governance | Proposal(proposal_id) | Proposal | Governance proposal state and timelock |
+| Governance | AllowedCalls | Vec\<AllowedCall\> | Deny-by-default `(contract, method)` execution allowlist (persistent) |
+| Governance | Signers / Threshold / TimelockSeconds | Vec\<Address\> / u32 / u64 | M-of-N governance configuration (instance) |
 
 ## Cross-Contract Calls
 
@@ -112,6 +133,7 @@ CouponEngine ──► OracleConsumer (read verified reports by report_id)
 DEXRouter ──► BondIssuer (settle purchase via transfer, debiting seller / crediting buyer)
 CreditRetirement ──► CouponEngine (verify credit ownership, read PeriodInfo for the vintage window)
 CreditRetirement ──► BondIssuer (verify holding, validate the caller's project_id)
+Governance ──► Administered Contracts (timelocked M-of-N calls gated by AllowedCalls)
 ```
 
 ## Bond Maturity
@@ -179,12 +201,23 @@ CreditRetirement ──► BondIssuer (verify holding, validate the caller's pro
 | POST | /oracle/challenge/:reportId | Submit a wallet-signed challenge transaction |
 | GET | /oracle/stats/:providerAddress | Provider stats + slash/challenge history |
 | GET | /oracle/monitoring/staleness | Per-project/provider staleness metric |
+| POST | /retirements/prepare | Build an unsigned credit retirement transaction |
+| POST | /retirements | Submit a wallet-signed credit retirement transaction |
+| GET | /retirements/:id/certificate | Get provenance certificate for a retirement |
+| GET | /governance/config | Get governance signers, threshold, timelock, and allowlist |
+| GET | /governance/proposals | List governance proposals |
+| POST | /governance/proposals/prepare | Build an unsigned governance proposal transaction |
+| POST | /auth/challenge | Request a wallet-signing authentication challenge |
+| POST | /auth/verify | Verify signed challenge and issue JWT |
+| GET | /health | Service and dependency health check |
+
+> For the complete endpoint catalog, see [README.md](../README.md#-api-reference).
 
 ### POST /bonds/:id/claim/prepare + POST /bonds/:id/claim
 
 Claims the caller's accrued coupon credits on `CouponEngine` and zeroes the
 holder's `AccruedCredits` balance for the bond. This is a two-step,
-pre-signed-transaction flow (see "Pre-signed investor transactions" below):
+pre-signed-transaction flow (see [Pre-signed investor transactions](../README.md#pre-signed-investor-transactions)):
 
 - **Identity.** The claiming address is the `sub` claim of the JWT. The
   optional `investorAddress` body field is only cross-checked against it: a
@@ -196,8 +229,7 @@ pre-signed-transaction flow (see "Pre-signed investor transactions" below):
   transaction as base64 XDR for the caller's own wallet to sign. This avoids
   consuming a nonce and a transaction fee on a no-op claim.
 - **Signing.** The caller's own wallet signs the XDR locally. The API never
-  holds or signs with an investor's key — see "Pre-signed investor
-  transactions" below for why this replaced a single shared
+  holds or signs with an investor's key — see [Pre-signed investor transactions](../README.md#pre-signed-investor-transactions) for why this replaced a single shared
   `INVESTOR_SECRET_KEY`.
 - **Submit.** `POST /bonds/:id/claim` with `signedTxXdr` submits the signed
   envelope after verifying its source account, contract address, and method

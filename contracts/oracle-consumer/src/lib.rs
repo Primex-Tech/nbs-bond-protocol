@@ -1,9 +1,11 @@
 #![no_std]
 #![allow(deprecated)]
-use nbbs_project_registry::ProjectRegistryClient;
-use nbbs_shared::{BiodiversityMetrics, OracleError, ProjectStatus, RegistryError, ReportStatus};
+pub use nbbs_shared::Report;
+use nbbs_shared::{
+    BiodiversityMetrics, OracleError, ProjectLinkage, ProjectStatus, RegistryError, ReportStatus,
+};
 use soroban_sdk::{
-    contract, contractimpl, contracttype, vec, Address, BytesN, Env, String, Symbol, Vec,
+    contract, contractimpl, contracttype, vec, Address, BytesN, Env, IntoVal, String, Symbol, Vec,
 };
 
 pub const CHALLENGE_WINDOW_SECONDS: u64 = 259200;
@@ -105,26 +107,7 @@ pub struct OracleProvider {
     pub registered_at: u64,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-#[contracttype]
-pub struct Report {
-    pub id: u64,
-    pub provider: Address,
-    /// Canonical project-registry `Project.id`.
-    pub project_id: u64,
-    /// Registry-authenticated metadata hash retained for compatibility with
-    /// bonds that currently reference projects by their metadata hash.
-    pub project_metadata_hash: BytesN<32>,
-    pub period_start: u64,
-    pub period_end: u64,
-    pub carbon_sequestered: i128,
-    pub biodiversity: BiodiversityMetrics,
-    pub methodology: Symbol,
-    pub ipfs_evidence_hash: BytesN<32>,
-    pub status: ReportStatus,
-    pub submitted_at: u64,
-    pub verified_at: u64,
-}
+// Report struct moved to nbbs-shared and re-exported above.
 
 #[derive(Clone)]
 #[contracttype]
@@ -395,8 +378,11 @@ impl OracleConsumer {
             .instance()
             .get(&DataKey::ProjectRegistry)
             .ok_or(OracleError::ProjectRegistryNotConfigured)?;
-        let registry_client = ProjectRegistryClient::new(&env, &registry_id);
-        let project = match registry_client.try_get_project_linkage(&project_id) {
+        let project = match env.try_invoke_contract::<ProjectLinkage, RegistryError>(
+            &registry_id,
+            &Symbol::new(&env, "get_project_linkage"),
+            (project_id,).into_val(&env),
+        ) {
             Ok(Ok(project)) => project,
             Err(Ok(RegistryError::ProjectNotFound)) => return Err(OracleError::ProjectNotFound),
             _ => return Err(OracleError::ProjectRegistryCallFailed),
@@ -1701,17 +1687,21 @@ fn finalize_challenge(
         let registry_id: Option<Address> = env.storage().instance().get(&DataKey::ProjectRegistry);
 
         if let Some(registry_id) = registry_id {
-            let registry_client = ProjectRegistryClient::new(env, &registry_id);
             let registry_nonce: u64 = env
                 .storage()
                 .instance()
                 .get(&DataKey::ProjectRegistryNonce)
                 .unwrap_or(0);
-            registry_client.revoke_project(
-                &env.current_contract_address(),
-                &report.project_id,
-                &String::from_str(env, "Project revoked due to rejected oracle report"),
-                &registry_nonce,
+            let _: () = env.invoke_contract(
+                &registry_id,
+                &Symbol::new(env, "revoke_project"),
+                (
+                    env.current_contract_address(),
+                    report.project_id,
+                    String::from_str(env, "Project revoked due to rejected oracle report"),
+                    registry_nonce,
+                )
+                    .into_val(env),
             );
             env.storage()
                 .instance()
