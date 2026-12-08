@@ -156,3 +156,17 @@ export interface WithdrawQuoteDto {
   amount: number;
   nonce?: number;
 }
+
+export interface PreparedTransaction {
+  xdr: string;
+  nonce: number;
+}
+
+export interface ClaimPrepareResponse {
+  xdr: string | null;
+  nonce: number | null;
+  bondId: number;
+  investorAddress: string;
+  credits: number;
+  transactionHash?: string;
+}
