@@ -170,3 +170,69 @@ export interface ClaimPrepareResponse {
   credits: number;
   transactionHash?: string;
 }
+
+export interface RetireCreditsDto {
+  bondId: number;
+  projectId: string;
+  periodIndex: number;
+  amount: number;
+  creditType: 'Carbon' | 'Biodiversity' | 'BlueCarbon';
+  certificateHash: string;
+}
+
+export interface RetireCreditsResult {
+  retirementId: number;
+  transactionHash: string;
+  holder: string;
+  bondId: number;
+  amount: number;
+}
+
+export interface RetirementCertificate {
+  retirementId: number;
+  holder: string;
+  bondId: number;
+  projectId: string;
+  vintageYear: number;
+  amount: number;
+  creditType: string;
+  certificateHash: string;
+  issuedAt: string;
+}
+
+export interface GovernanceConfig {
+  signers: string[];
+  threshold: number;
+  timelockSeconds: number;
+  proposalCount: number;
+  allowedCalls: { contract: string; functionName: string }[];
+}
+
+export interface GovernanceProposal {
+  id: number;
+  proposer: string;
+  target: string;
+  method: string;
+  description: string;
+  status: string;
+  approvalCount: number;
+  vetoCount: number;
+  createdAt: string;
+  expiresAt: string;
+}
+
+export interface OracleReport {
+  id: number;
+  projectId: string;
+  provider: string;
+  carbonSequesteredKg: number;
+  status: string;
+  submittedAt: string;
+}
+
+export interface OracleProviderInfo {
+  address: string;
+  name: string;
+  active: boolean;
+  healthStatus?: string;
+}

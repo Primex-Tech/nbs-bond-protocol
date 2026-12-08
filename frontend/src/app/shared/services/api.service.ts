@@ -12,6 +12,8 @@ import {
   QuoteBalanceResponse, QuoteTransactionResponse,
   QuoteAsset, DepositQuoteDto, WithdrawQuoteDto,
   HolderListResponse, PreparedTransaction,
+  RetireCreditsDto, RetireCreditsResult, RetirementCertificate,
+  GovernanceConfig, GovernanceProposal, OracleReport, OracleProviderInfo,
 } from '../interfaces/bond.interface';
 
 @Injectable({ providedIn: 'root' })
@@ -228,5 +230,131 @@ export class ApiService {
       '/api/marketplace/withdraw',
       (signedTxXdr) => ({ ...data, signedTxXdr }),
     );
+  }
+
+  // ── Credit Retirements ──────────────────────────────────────────
+
+  retireCredits(data: RetireCreditsDto): Observable<RetireCreditsResult> {
+    return this.signAndSubmit<RetireCreditsResult>(
+      '/api/retirements/prepare',
+      data,
+      '/api/retirements',
+      (signedTxXdr) => ({ ...data, signedTxXdr }),
+    );
+  }
+
+  getHolderRetirements(address: string): Observable<{
+    holder: string;
+    retirementIds: number[];
+    totalRetired: number;
+  }> {
+    return this.http.get<{
+      holder: string;
+      retirementIds: number[];
+      totalRetired: number;
+    }>(`/api/retirements/holder/${address}`, { headers: this.headers() });
+  }
+
+  getRetirementCertificate(id: number): Observable<RetirementCertificate> {
+    return this.http.get<RetirementCertificate>(`/api/retirements/${id}/certificate`, {
+      headers: this.headers(),
+    });
+  }
+
+  // ── Governance ──────────────────────────────────────────────────
+
+  getGovernanceConfig(): Observable<GovernanceConfig> {
+    return this.http.get<GovernanceConfig>('/api/governance/config', {
+      headers: this.headers(),
+    });
+  }
+
+  getProposals(page = 1, limit = 20): Observable<PaginatedResponse<GovernanceProposal>> {
+    return this.http.get<PaginatedResponse<GovernanceProposal>>('/api/governance/proposals', {
+      params: { page, limit },
+      headers: this.headers(),
+    });
+  }
+
+  proposeGovernanceAction(data: {
+    target: string;
+    method: string;
+    args?: (string | number)[];
+    description: string;
+  }): Observable<{ proposalId: number; transactionHash: string }> {
+    return this.signAndSubmit<{ proposalId: number; transactionHash: string }>(
+      '/api/governance/proposals/prepare',
+      data,
+      '/api/governance/proposals',
+      (signedTxXdr) => ({ signedTxXdr }),
+    );
+  }
+
+  voteProposal(
+    proposalId: number,
+    choice: 'approve' | 'veto',
+  ): Observable<{ proposalId: number; transactionHash: string }> {
+    return this.signAndSubmit<{ proposalId: number; transactionHash: string }>(
+      `/api/governance/proposals/${proposalId}/vote/prepare`,
+      { choice },
+      `/api/governance/proposals/${proposalId}/vote`,
+      (signedTxXdr) => ({ choice, signedTxXdr }),
+    );
+  }
+
+  executeProposal(proposalId: number): Observable<{ proposalId: number; transactionHash: string }> {
+    return this.signAndSubmit<{ proposalId: number; transactionHash: string }>(
+      `/api/governance/proposals/${proposalId}/execute/prepare`,
+      {},
+      `/api/governance/proposals/${proposalId}/execute`,
+      (signedTxXdr) => ({ signedTxXdr }),
+    );
+  }
+
+  // ── Oracle & Admin Lifecycle ────────────────────────────────────
+
+  getOracleReports(projectId: string): Observable<OracleReport[]> {
+    return this.http.get<OracleReport[]>(`/api/oracle/reports/${projectId}`, {
+      headers: this.headers(),
+    });
+  }
+
+  getOracleProviders(): Observable<OracleProviderInfo[]> {
+    return this.http.get<OracleProviderInfo[]>('/api/oracle/providers', {
+      headers: this.headers(),
+    });
+  }
+
+  getOracleStaleness(): Observable<Record<string, unknown>> {
+    return this.http.get<Record<string, unknown>>('/api/oracle/monitoring/staleness', {
+      headers: this.headers(),
+    });
+  }
+
+  challengeReport(reportId: number, reason: string): Observable<{ transactionHash: string }> {
+    return this.signAndSubmit<{ transactionHash: string }>(
+      `/api/oracle/challenge/${reportId}/prepare`,
+      { reason },
+      `/api/oracle/challenge/${reportId}`,
+      (signedTxXdr) => ({ reason, signedTxXdr }),
+    );
+  }
+
+  approveProject(projectId: number): Observable<Project> {
+    return this.http.post<Project>(`/api/projects/${projectId}/approve`, {}, {
+      headers: this.headers(),
+    });
+  }
+
+  distributeCoupon(bondId: number, periodIndex: number, reportId: number): Observable<unknown> {
+    return this.http.post(`/api/bonds/${bondId}/coupon`, { periodIndex, reportId }, {
+      headers: this.headers(),
+    });
+  }
+
+  matureBond(bondId: number): Observable<Bond> {
+    return this.http.post<Bond>(`/api/bonds/${bondId}/mature`, {}, {
+      headers: this.headers(),
+    });
   }
 }

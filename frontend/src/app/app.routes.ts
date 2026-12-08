@@ -19,6 +19,18 @@ export const routes: Routes = [
     loadChildren: () => import('./bonds/bonds.routes'),
   },
   {
+    path: 'retirements',
+    loadComponent: () => import('./retirements/retirements.component').then(m => m.RetirementsComponent),
+  },
+  {
+    path: 'governance',
+    loadComponent: () => import('./governance/governance.component').then(m => m.GovernanceComponent),
+  },
+  {
+    path: 'oracle',
+    loadComponent: () => import('./oracle/oracle.component').then(m => m.OracleComponent),
+  },
+  {
     path: 'auth',
     loadChildren: () => import('./auth/auth.routes'),
   },
