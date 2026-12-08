@@ -84,10 +84,11 @@ run_deploy "$ENV_FILE" > "${TMP_DIR}/complete.log"
 expected_keys=(
   "PROJECT_REGISTRY_ADDRESS"
   "BOND_ISSUER_ADDRESS"
-  "COUPON_ENGINE_ADDRESS"
   "ORACLE_CONSUMER_ADDRESS"
+  "COUPON_ENGINE_ADDRESS"
   "DEX_ROUTER_ADDRESS"
   "CREDIT_RETIREMENT_ADDRESS"
+  "GOVERNANCE_ADDRESS"
 )
 
 for index in "${!expected_keys[@]}"; do
@@ -103,7 +104,7 @@ run_deploy "$ENV_FILE" > "${TMP_DIR}/repeat.log"
 
 for index in "${!expected_keys[@]}"; do
   key="${expected_keys[$index]}"
-  address_number=$((index + 7))
+  address_number=$((index + 8))
   assert_line "${key}=CMOCK${address_number}" "$ENV_FILE"
   assert_single_key "$key" "$ENV_FILE"
 done
@@ -129,8 +130,8 @@ fi
 
 assert_line "PROJECT_REGISTRY_ADDRESS=CMOCK1" "$PARTIAL_ENV_FILE"
 assert_line "BOND_ISSUER_ADDRESS=CMOCK2" "$PARTIAL_ENV_FILE"
-assert_line "COUPON_ENGINE_ADDRESS=CMOCK3" "$PARTIAL_ENV_FILE"
-assert_line "ORACLE_CONSUMER_ADDRESS=COLDORACLE" "$PARTIAL_ENV_FILE"
+assert_line "ORACLE_CONSUMER_ADDRESS=CMOCK3" "$PARTIAL_ENV_FILE"
+assert_line "COUPON_ENGINE_ADDRESS=COLDCOUPON" "$PARTIAL_ENV_FILE"
 assert_line "DEX_ROUTER_ADDRESS=COLDDEX" "$PARTIAL_ENV_FILE"
 assert_line "CREDIT_RETIREMENT_ADDRESS=COLDCREDIT" "$PARTIAL_ENV_FILE"
 assert_line "ADMIN_SECRET_KEY=SPARTIALKEEP" "$PARTIAL_ENV_FILE"

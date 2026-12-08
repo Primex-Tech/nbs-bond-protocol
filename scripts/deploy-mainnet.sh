@@ -21,29 +21,32 @@ CONTRACTS=(
   "shared"
   "project-registry"
   "bond-issuer"
-  "coupon-engine"
   "oracle-consumer"
+  "coupon-engine"
   "dex-router"
   "credit-retirement"
+  "governance"
 )
 
 declare -A PKG_MAP=(
   ["shared"]="nbbs-shared"
   ["project-registry"]="nbbs-project-registry"
   ["bond-issuer"]="nbbs-bonds"
-  ["coupon-engine"]="nbbs-coupon-engine"
   ["oracle-consumer"]="nbbs-oracle-consumer"
+  ["coupon-engine"]="nbbs-coupon-engine"
   ["dex-router"]="nbbs-dex-router"
   ["credit-retirement"]="nbbs-credit-retirement"
+  ["governance"]="nbbs-governance"
 )
 
 declare -A ENV_MAP=(
   ["project-registry"]="PROJECT_REGISTRY_ADDRESS"
   ["bond-issuer"]="BOND_ISSUER_ADDRESS"
-  ["coupon-engine"]="COUPON_ENGINE_ADDRESS"
   ["oracle-consumer"]="ORACLE_CONSUMER_ADDRESS"
+  ["coupon-engine"]="COUPON_ENGINE_ADDRESS"
   ["dex-router"]="DEX_ROUTER_ADDRESS"
   ["credit-retirement"]="CREDIT_RETIREMENT_ADDRESS"
+  ["governance"]="GOVERNANCE_ADDRESS"
 )
 
 # Read a value back from the env file (updated as deployment progresses)
@@ -99,10 +102,28 @@ for contract in "${CONTRACTS[@]}"; do
   echo "  Initializing..."
   constructor_args=(--arg "$ADMIN_ADDRESS")
   case "$contract" in
+    coupon-engine)
+      constructor_args+=(
+        --arg "$(get_env_value BOND_ISSUER_ADDRESS)"
+        --arg "$(get_env_value ORACLE_CONSUMER_ADDRESS)"
+        --arg "$(get_env_value PROJECT_REGISTRY_ADDRESS)"
+      )
+      ;;
     dex-router|credit-retirement)
       constructor_args+=(
         --arg "$(get_env_value BOND_ISSUER_ADDRESS)"
         --arg "$(get_env_value COUPON_ENGINE_ADDRESS)"
+      )
+      ;;
+    governance)
+      GOV_SIGNERS="${GOVERNANCE_SIGNERS:-[\"${ADMIN_ADDRESS}\"]}"
+      GOV_THRESHOLD="${GOVERNANCE_THRESHOLD:-1}"
+      GOV_TIMELOCK="${GOVERNANCE_TIMELOCK_SECONDS:-86400}"
+      constructor_args=(
+        --arg "$GOV_SIGNERS"
+        --arg "$GOV_THRESHOLD"
+        --arg "$GOV_TIMELOCK"
+        --arg "[]"
       )
       ;;
   esac

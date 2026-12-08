@@ -17,10 +17,11 @@ CONTRACTS=(
   "shared"
   "project-registry"
   "bond-issuer"
-  "coupon-engine"
   "oracle-consumer"
+  "coupon-engine"
   "dex-router"
   "credit-retirement"
+  "governance"
 )
 
 # Keep these mappings compatible with the Bash 3.2 version shipped by macOS.
@@ -29,10 +30,11 @@ package_for_contract() {
     shared) echo "nbbs-shared" ;;
     project-registry) echo "nbbs-project-registry" ;;
     bond-issuer) echo "nbbs-bonds" ;;
-    coupon-engine) echo "nbbs-coupon-engine" ;;
     oracle-consumer) echo "nbbs-oracle-consumer" ;;
+    coupon-engine) echo "nbbs-coupon-engine" ;;
     dex-router) echo "nbbs-dex-router" ;;
     credit-retirement) echo "nbbs-credit-retirement" ;;
+    governance) echo "nbbs-governance" ;;
     *) return 1 ;;
   esac
 }
@@ -41,10 +43,11 @@ env_key_for_contract() {
   case "$1" in
     project-registry) echo "PROJECT_REGISTRY_ADDRESS" ;;
     bond-issuer) echo "BOND_ISSUER_ADDRESS" ;;
-    coupon-engine) echo "COUPON_ENGINE_ADDRESS" ;;
     oracle-consumer) echo "ORACLE_CONSUMER_ADDRESS" ;;
+    coupon-engine) echo "COUPON_ENGINE_ADDRESS" ;;
     dex-router) echo "DEX_ROUTER_ADDRESS" ;;
     credit-retirement) echo "CREDIT_RETIREMENT_ADDRESS" ;;
+    governance) echo "GOVERNANCE_ADDRESS" ;;
     *) return 1 ;;
   esac
 }
@@ -107,10 +110,28 @@ for contract in "${CONTRACTS[@]}"; do
   echo "  Initializing..."
   constructor_args=(--arg "$ADMIN_ADDRESS")
   case "$contract" in
+    coupon-engine)
+      constructor_args+=(
+        --arg "$(get_env_value BOND_ISSUER_ADDRESS)"
+        --arg "$(get_env_value ORACLE_CONSUMER_ADDRESS)"
+        --arg "$(get_env_value PROJECT_REGISTRY_ADDRESS)"
+      )
+      ;;
     dex-router|credit-retirement)
       constructor_args+=(
         --arg "$(get_env_value BOND_ISSUER_ADDRESS)"
         --arg "$(get_env_value COUPON_ENGINE_ADDRESS)"
+      )
+      ;;
+    governance)
+      GOV_SIGNERS="${GOVERNANCE_SIGNERS:-[\"${ADMIN_ADDRESS}\"]}"
+      GOV_THRESHOLD="${GOVERNANCE_THRESHOLD:-1}"
+      GOV_TIMELOCK="${GOVERNANCE_TIMELOCK_SECONDS:-86400}"
+      constructor_args=(
+        --arg "$GOV_SIGNERS"
+        --arg "$GOV_THRESHOLD"
+        --arg "$GOV_TIMELOCK"
+        --arg "[]"
       )
       ;;
   esac
