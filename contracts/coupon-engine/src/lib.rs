@@ -23,9 +23,6 @@ pub enum DataKey {
     BondProject(u64),
     BondCreditType(u64),
     UndistributedTotal(u64),
-    /// Set to `true` once `UndistributedTotal` has been initialised for a
-    /// bond.  Used to distinguish "never set" from "set to 0".
-    UndistributedTotalInitialized(u64),
     /// Per-type breakdown of a bond's undistributed dust (issue #110).
     /// Mirrors `AccruedCreditsByType`: for a Carbon/BlueCarbon/Biodiversity
     /// bond only one type is ever nonzero; for a Basket bond both may be.
@@ -47,6 +44,9 @@ pub enum DataKey {
     /// item so a holder that already appeared in a previous batch is
     /// silently skipped and never double-paid.
     HolderDistributed(u64, u32, Address),
+    /// Set to `true` once `UndistributedTotal` has been initialised for a
+    /// bond.  Used to distinguish "never set" from "set to 0".
+    UndistributedTotalInitialized(u64),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
