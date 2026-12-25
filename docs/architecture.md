@@ -21,7 +21,7 @@ pub fn bond_count(...)
 // Public functions
 pub fn distribute_coupon(caller, bond_id, period, holders, report_id, nonce)
 pub fn claim_credits(caller, bond_id, nonce)   // withdraw accrued credits
-pub fn sweep_undistributed(caller, bond_id, nonce)  // admin-only dust recovery
+pub fn sweep_undistributed(caller, bond_id, destination, nonce)  // admin-only: credit dust to destination
 pub fn accrued_credits(...)
 pub fn accrued_credits_by_type(bond_id, holder, credit_type)  // per-type split for Basket bonds
 pub fn get_bond_credit_type(bond_id)
@@ -80,7 +80,25 @@ pub fn get_retirement_certificate(...)
 pub fn get_bond_retirements(...)
 pub fn get_bond_certificates(...)
 pub fn extend_retirement_ttl(...)
-pub fn get_retired_balance(...)
+pub fn get_total_retired(...)
+```
+
+### Governance
+```rust
+// Public functions
+pub fn propose(...)
+pub fn vote_approve(...)
+pub fn vote_veto(...)
+pub fn execute(...)
+pub fn cancel(...)
+pub fn set_allowed_calls(...)
+pub fn get_proposal(...)
+pub fn get_vote(...)
+pub fn get_allowed_calls(...)
+pub fn is_call_allowed(...)
+pub fn get_signers(...)
+pub fn get_threshold(...)
+pub fn get_timelock(...)
 ```
 
 ## Storage Layout
@@ -102,6 +120,9 @@ pub fn get_retired_balance(...)
 | CreditRetirement | BondHolderRetirements(bond_id, holder) | Vec<u64> | Certificate index by bond and holder (persistent) |
 | CreditRetirement | HolderRetirements(holder) | Vec<u64> | All retirement ids for a holder (persistent) |
 | CreditRetirement | RetiredPerBond(bond_id, holder) | i128 | Credits already retired against a bond (persistent) |
+| Governance | Proposal(proposal_id) | Proposal | Governance proposal state and timelock |
+| Governance | AllowedCalls | Vec\<AllowedCall\> | Deny-by-default `(contract, method)` execution allowlist (persistent) |
+| Governance | Signers / Threshold / TimelockSeconds | Vec\<Address\> / u32 / u64 | M-of-N governance configuration (instance) |
 
 ## Cross-Contract Calls
 
@@ -112,6 +133,7 @@ CouponEngine ──► OracleConsumer (read verified reports by report_id)
 DEXRouter ──► BondIssuer (settle purchase via transfer, debiting seller / crediting buyer)
 CreditRetirement ──► CouponEngine (verify credit ownership, read PeriodInfo for the vintage window)
 CreditRetirement ──► BondIssuer (verify holding, validate the caller's project_id)
+Governance ──► Administered Contracts (timelocked M-of-N calls gated by AllowedCalls)
 ```
 
 ## Bond Maturity
@@ -138,7 +160,7 @@ CreditRetirement ──► BondIssuer (verify holding, validate the caller's pro
 - It reads the report from the `OracleConsumer` contract and rejects any report whose status is not `Verified` (`ReportNotVerified`).
 - The report's registry-authenticated `project_metadata_hash` must match the bond's registered project metadata hash, otherwise distribution is rejected; the report's canonical registry identity remains its numeric `project_id`.
 - The verified report id is persisted in `PeriodInfo`, making every distribution auditable back to its evidence.
-- Integer-division remainder that cannot be allocated to holders is recorded as `undistributed` per period and aggregated in `UndistributedTotal`; the admin can recover it via `sweep_undistributed`, preventing value from being silently lost.
+- Integer-division remainder that cannot be allocated to holders is recorded as `undistributed` per period and aggregated in `UndistributedTotal`; the admin can recover it via `sweep_undistributed`, which credits the dust to a `destination` wallet's `AccruedCredits` rather than destroying it.
 
 ## Retirement Certificates
 
@@ -154,14 +176,17 @@ CreditRetirement ──► BondIssuer (verify holding, validate the caller's pro
 | POST | /bonds | Issue a new bond tranche |
 | GET | /bonds | List active bond tranches |
 | GET | /bonds/:id | Get bond details |
-| POST | /bonds/:id/subscribe | Subscribe to bond |
+| POST | /bonds/:id/subscribe/prepare | Build an unsigned subscribe transaction for the investor's wallet to sign |
+| POST | /bonds/:id/subscribe | Submit a wallet-signed subscribe transaction |
 | GET | /bonds/:id/holders | List token holders |
 | POST | /bonds/:id/coupon | Trigger coupon distribution (by report_id) |
-| POST | /bonds/:id/claim | Claim accrued credits (JWT; claims for the session wallet only) |
+| POST | /bonds/:id/claim/prepare | Build an unsigned claim transaction for the caller's wallet to sign (JWT; session wallet only) |
+| POST | /bonds/:id/claim | Submit a wallet-signed claim transaction (JWT; claims for the session wallet only) |
 | GET | /bonds/:id/undistributed | Get undistributed coupon dust total |
 | GET | /bonds/:id/periods | Coupon period history (paginated, optional `?include_report=true`) |
-| POST | /bonds/:id/sweep-undistributed | Admin: sweep undistributed coupon dust (admin only) |
-| POST | /bonds/:id/transfer | Transfer bond tokens to another address |
+| POST | /bonds/:id/sweep-undistributed | Admin: sweep undistributed coupon dust to `destination` (defaults to admin) |
+| POST | /bonds/:id/transfer/prepare | Build an unsigned transfer transaction for the sending wallet to sign |
+| POST | /bonds/:id/transfer | Submit a wallet-signed transfer transaction |
 | POST | /projects | Register project |
 | GET | /projects | List projects |
 | GET | /projects/:id | Get project details |
@@ -172,31 +197,75 @@ CreditRetirement ──► BondIssuer (verify holding, validate the caller's pro
 | GET | /marketplace/prices | Current prices |
 | POST | /oracle/reports | Submit oracle report |
 | GET | /oracle/reports/:projectId | Get project oracle history |
-| POST | /oracle/challenge/:reportId | Challenge a report |
+| POST | /oracle/challenge/:reportId/prepare | Build an unsigned challenge transaction for the challenger's wallet to sign |
+| POST | /oracle/challenge/:reportId | Submit a wallet-signed challenge transaction |
 | GET | /oracle/stats/:providerAddress | Provider stats + slash/challenge history |
 | GET | /oracle/monitoring/staleness | Per-project/provider staleness metric |
+| POST | /retirements/prepare | Build an unsigned credit retirement transaction |
+| POST | /retirements | Submit a wallet-signed credit retirement transaction |
+| GET | /retirements/:id/certificate | Get provenance certificate for a retirement |
+| GET | /governance/config | Get governance signers, threshold, timelock, and allowlist |
+| GET | /governance/proposals | List governance proposals |
+| POST | /governance/proposals/prepare | Build an unsigned governance proposal transaction |
+| POST | /auth/challenge | Request a wallet-signing authentication challenge |
+| POST | /auth/verify | Verify signed challenge and issue JWT |
+| GET | /health | Service and dependency health check |
 
-### POST /bonds/:id/claim
+> For the complete endpoint catalog, see [README.md](../README.md#-api-reference).
+
+### POST /bonds/:id/claim/prepare + POST /bonds/:id/claim
 
 Claims the caller's accrued coupon credits on `CouponEngine` and zeroes the
-holder's `AccruedCredits` balance for the bond.
+holder's `AccruedCredits` balance for the bond. This is a two-step,
+pre-signed-transaction flow (see [Pre-signed investor transactions](../README.md#pre-signed-investor-transactions)):
 
 - **Identity.** The claiming address is the `sub` claim of the JWT. The
   optional `investorAddress` body field is only cross-checked against it: a
   mismatch returns **403** (an authorisation failure), a malformed address
   returns **400**.
-- **Signing.** The API signs with `INVESTOR_SECRET_KEY`, so it can only claim
-  for that wallet; any other authenticated caller gets **403**. Accepting a
-  wallet-signed XDR is the intended replacement for this server-side custody.
+- **Prepare.** `POST /bonds/:id/claim/prepare` reads the accrued total and
+  returns `credits: 0` with `xdr`/`nonce: null` if nothing is accrued —
+  otherwise it reserves a nonce and returns an unsigned `claim_credits`
+  transaction as base64 XDR for the caller's own wallet to sign. This avoids
+  consuming a nonce and a transaction fee on a no-op claim.
+- **Signing.** The caller's own wallet signs the XDR locally. The API never
+  holds or signs with an investor's key — see [Pre-signed investor transactions](../README.md#pre-signed-investor-transactions) for why this replaced a single shared
+  `INVESTOR_SECRET_KEY`.
+- **Submit.** `POST /bonds/:id/claim` with `signedTxXdr` submits the signed
+  envelope after verifying its source account, contract address, and method
+  match what was prepared.
 - **Amount.** `credits` is the value `claim_credits` returned — the balance it
   actually zeroed — so partial retirements and concurrent accruals are always
   reflected. Nothing is served from cache.
-- **No-op claims.** When nothing is accrued the endpoint returns
-  `credits: 0` with an empty `transactionHash` instead of submitting a
-  transaction that would consume a nonce and a fee for no effect.
 
 ```json
 { "bondId": 1, "investorAddress": "G...", "credits": 500, "transactionHash": "..." }
+```
+
+### POST /bonds/:id/sweep-undistributed
+
+Admin-only. Calls `CouponEngine.sweep_undistributed` and credits leftover
+coupon dust to a wallet's `AccruedCredits` (the same path holders use, so
+the destination can later `claim_credits`).
+
+- **Destination.** Optional body field `destination` (a Stellar public
+  key). When omitted the API credits the protocol admin — the public key of
+  `ADMIN_SECRET_KEY`. Pass a dedicated treasury address when dust should
+  not land on the admin wallet; there is no separate `TREASURY_*` env
+  default.
+- **Response.** Mirrors on-chain `SweepReceipt`: `amount` (also aliased as
+  `swept`), `carbonAmount`, `biodiversityAmount`, and `destination`.
+
+```json
+{
+  "bondId": 1,
+  "destination": "G...",
+  "amount": 42,
+  "carbonAmount": 30,
+  "biodiversityAmount": 12,
+  "swept": 42,
+  "transactionHash": "..."
+}
 ```
 
 ## Frontend

@@ -83,16 +83,28 @@ export class WalletService {
    * tell a declined prompt apart from an extension that stopped responding.
    */
   async signChallenge(challenge: string): Promise<string> {
+    return this.signXdr(challenge, 'Freighter could not sign the challenge.');
+  }
+
+  /**
+   * Signs an unsigned Soroban transaction XDR returned by an API `/prepare`
+   * endpoint using Freighter.
+   */
+  async signTransaction(unsignedXdr: string): Promise<string> {
+    return this.signXdr(unsignedXdr, 'Freighter could not sign the transaction.');
+  }
+
+  private async signXdr(xdr: string, failureMessage: string): Promise<string> {
     this.error.set(null);
     try {
       const { signedTxXdr, error } = await this.guard(
         () =>
-          this.freighter.signTransaction(challenge, {
+          this.freighter.signTransaction(xdr, {
             networkPassphrase: environment.networkPassphrase,
           }),
-        'Freighter could not sign the challenge.',
+        failureMessage,
       );
-      if (error) throw this.toWalletError(error, 'Freighter could not sign the challenge.');
+      if (error) throw this.toWalletError(error, failureMessage);
       if (!signedTxXdr) throw new WalletError('rejected', 'The signature request was declined.');
 
       return signedTxXdr;

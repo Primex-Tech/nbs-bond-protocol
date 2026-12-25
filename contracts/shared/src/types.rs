@@ -1,4 +1,4 @@
-use soroban_sdk::{contracttype, BytesN, Symbol, Vec};
+use soroban_sdk::{contracttype, Address, BytesN, Symbol, Vec};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[contracttype]
@@ -67,6 +67,18 @@ pub enum ProjectStatus {
     Inactive,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+#[contracttype]
+pub struct Project {
+    pub id: u64,
+    pub owner: Address,
+    pub metadata_ipfs_hash: BytesN<32>,
+    pub name: Symbol,
+    pub status: ProjectStatus,
+    pub methodology: Symbol,
+    pub country: Symbol,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[contracttype]
 pub enum ReportStatus {
@@ -90,4 +102,46 @@ pub enum ReportStatus {
 pub enum VoteChoice {
     Approve,
     Veto,
+}
+
+/// Minimal registry-owned data needed to link an oracle report to a project.
+#[derive(Clone, Debug, PartialEq)]
+#[contracttype]
+pub struct ProjectLinkage {
+    pub id: u64,
+    pub metadata_ipfs_hash: BytesN<32>,
+    pub status: ProjectStatus,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+#[contracttype]
+pub struct Report {
+    pub id: u64,
+    pub provider: Address,
+    /// Canonical project-registry `Project.id`.
+    pub project_id: u64,
+    /// Registry-authenticated metadata hash retained for compatibility with
+    /// bonds that currently reference projects by their metadata hash.
+    pub project_metadata_hash: BytesN<32>,
+    pub period_start: u64,
+    pub period_end: u64,
+    pub carbon_sequestered: i128,
+    pub biodiversity: BiodiversityMetrics,
+    pub methodology: Symbol,
+    pub ipfs_evidence_hash: BytesN<32>,
+    pub status: ReportStatus,
+    pub submitted_at: u64,
+    pub verified_at: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[contracttype]
+pub struct PeriodInfo {
+    pub period_index: u32,
+    pub start_time: u64,
+    pub end_time: u64,
+    pub total_credits_earned: i128,
+    pub distributed: bool,
+    pub report_id: u64,
+    pub undistributed: i128,
 }

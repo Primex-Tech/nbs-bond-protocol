@@ -18,6 +18,8 @@ const redisMock = {
   exists: jest.fn(),
   set: jest.fn(),
   eval: jest.fn(),
+  sAdd: jest.fn(),
+  sMembers: jest.fn(),
 };
 
 jest.mock('@redis/client', () => ({
@@ -45,7 +47,7 @@ jest.mock('@stellar/stellar-sdk', () => {
 // ─── Imports (after mocks) ───────────────────────────────────────────────────
 
 import { NonceService } from './nonce.service';
-import { nativeToScVal } from '@stellar/stellar-sdk';
+import { nativeToScVal, Keypair } from '@stellar/stellar-sdk';
 import { InternalServerErrorException } from '@nestjs/common';
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -75,9 +77,11 @@ describe('NonceService', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
-    // Default: Redis SET and eval succeed.
+    // Default: Redis SET, eval, and set operations succeed.
     redisMock.set.mockResolvedValue('OK');
     redisMock.eval.mockResolvedValue(1); // INCR returns 1 → nonce 0
+    redisMock.sAdd.mockResolvedValue(1);
+    redisMock.sMembers.mockResolvedValue([]);
     service = new NonceService();
   });
 
@@ -231,6 +235,85 @@ describe('NonceService', () => {
     });
   });
 
+  // ── Known-pairs registry (feeds NonceReconcilerService) ─────────────────────
+
+  describe('known-pairs tracking', () => {
+    it('records the pair in the registry when next() is called', async () => {
+      redisMock.exists.mockResolvedValueOnce(1); // warm key, skip sync
+      redisMock.eval.mockResolvedValueOnce(6); // INCR → 6 → nonce 5
+
+      await service.next(CONTRACT, ADDRESS);
+
+      expect(redisMock.sAdd).toHaveBeenCalledWith(
+        'nonce:known-pairs',
+        `${CONTRACT}:${ADDRESS}`,
+      );
+    });
+
+    it('records the pair in the registry when sync() is called directly', async () => {
+      getContractDataMock.mockResolvedValueOnce(makeLedgerEntry(7));
+
+      await service.sync(CONTRACT, ADDRESS);
+
+      expect(redisMock.sAdd).toHaveBeenCalledWith(
+        'nonce:known-pairs',
+        `${CONTRACT}:${ADDRESS}`,
+      );
+    });
+
+    it('never fails nonce allocation when registry tracking fails', async () => {
+      redisMock.sAdd.mockRejectedValueOnce(new Error('redis down'));
+      redisMock.exists.mockResolvedValueOnce(1);
+      redisMock.eval.mockResolvedValueOnce(6);
+
+      const nonce = await service.next(CONTRACT, ADDRESS);
+
+      expect(nonce).toBe(5);
+    });
+
+    it('lists known pairs for the reconciler, skipping malformed members', async () => {
+      redisMock.sMembers.mockResolvedValueOnce([
+        `${CONTRACT}:${ADDRESS}`,
+        'malformed-no-colon',
+        'trailing-colon:',
+      ]);
+
+      const pairs = await service.listKnownPairs();
+
+      expect(pairs).toEqual([{ contractAddress: CONTRACT, address: ADDRESS }]);
+    });
+  });
+
+  // ── Self-healing after a Redis flush ───────────────────────────────────────
+  // The exact operational outage from issue #85: Redis loses all nonce keys
+  // (restart, eviction, container replacement) while the on-chain counters
+  // keep their real values. The very next API call must recover on its own.
+
+  describe('next() — self-healing after a simulated Redis flush', () => {
+    it('re-syncs from the chain without manual intervention once the key is lost', async () => {
+      // Warm-up: the key exists in Redis, so this call never touches the chain.
+      redisMock.exists.mockResolvedValueOnce(1);
+      redisMock.eval.mockResolvedValueOnce(6); // INCR → 6 → nonce 5
+      await service.next(CONTRACT, ADDRESS);
+      expect(getContractDataMock).not.toHaveBeenCalled();
+
+      // Simulate the flush: every nonce key is now gone from Redis.
+      redisMock.exists.mockResolvedValueOnce(0); // key missing post-flush
+      redisMock.set.mockResolvedValueOnce('OK'); // lock acquired
+      redisMock.set.mockResolvedValueOnce('OK'); // sync() seeds the key
+      redisMock.eval.mockResolvedValueOnce(1); // lock release
+      redisMock.eval.mockResolvedValueOnce(8); // INCR from 7 → 8
+      // The chain still holds the ground truth: nonce 7 for this address.
+      getContractDataMock.mockResolvedValueOnce(makeLedgerEntry(7));
+
+      const nonce = await service.next(CONTRACT, ADDRESS);
+
+      // Recovered the authoritative value — no manual Redis reset required.
+      expect(getContractDataMock).toHaveBeenCalledTimes(1);
+      expect(nonce).toBe(7);
+    });
+  });
+
   // ── Case (e) ───────────────────────────────────────────────────────────────
   // sync() defaults to 0 when on-chain entry is absent (new address).
   describe('sync() — on-chain entry absent', () => {
@@ -326,6 +409,256 @@ describe('NonceService', () => {
       jest.useRealTimers();
 
       expect(caughtError).toBeInstanceOf(InternalServerErrorException);
+    });
+  });
+
+  // ── Concurrent subscriptions from DIFFERENT investor addresses ─────────────
+  //
+  // This is the scenario #116 ("Fix Nonce Collisions by Removing Shared
+  // INVESTOR_SECRET_KEY") actually fixes: 10 different real investors, each
+  // signing with their own wallet, subscribing at the same moment. Before the
+  // fix, every investor operation was signed with one shared
+  // INVESTOR_SECRET_KEY, so all 10 requests shared one on-chain sequence
+  // number/nonce regardless of what NonceService did. Now that each investor
+  // submits their own pre-signed transaction, NonceService.next() must hand
+  // out correctly-scoped, non-colliding nonces per (contract, address) pair
+  // under real concurrency.
+  //
+  // A hand-rolled in-memory fake Redis is used here (rather than sequencing
+  // dozens of mockResolvedValueOnce() calls by hand, as the two-caller case
+  // above does) because 10 independent addresses each drive their own
+  // EXISTS → SET(NX lock) → sync() → INCR+EXPIRE sequence, and the ordering
+  // between them is exactly what this test must NOT assume.
+  describe('next() — 10 concurrent subscriptions from different investor addresses', () => {
+    function createFakeRedis() {
+      const store = new Map<string, string>();
+
+      return {
+        async connect(): Promise<void> {},
+        async exists(key: string): Promise<number> {
+          return store.has(key) ? 1 : 0;
+        },
+        async set(
+          key: string,
+          value: string,
+          opts?: { NX?: boolean; EX?: number; PX?: number },
+        ): Promise<'OK' | null> {
+          if (opts?.NX && store.has(key)) {
+            return null;
+          }
+          store.set(key, value);
+          return 'OK';
+        },
+        async eval(
+          script: string,
+          params: { keys: string[]; arguments: string[] },
+        ): Promise<number> {
+          const [key] = params.keys;
+          if (script.includes('INCR')) {
+            const next = Number(store.get(key) ?? '0') + 1;
+            store.set(key, String(next));
+            return next;
+          }
+          if (script.includes('DECR')) {
+            const next = Number(store.get(key) ?? '0') - 1;
+            store.set(key, String(next));
+            return next;
+          }
+          if (script.includes('GET') && script.includes('DEL')) {
+            // Lock release: check-and-delete.
+            const token = params.arguments[0];
+            if (store.get(key) === token) {
+              store.delete(key);
+              return 1;
+            }
+            return 0;
+          }
+          throw new Error(`unexpected Lua script in fake redis: ${script}`);
+        },
+      };
+    }
+
+    it('allocates distinct, correctly-incrementing nonces per address with no collisions', async () => {
+      const { createClient } = jest.requireMock('@redis/client') as {
+        createClient: jest.Mock;
+      };
+      const fakeRedis = createFakeRedis();
+      createClient.mockReturnValueOnce(fakeRedis);
+
+      // Fresh NonceService instance bound to the fake redis above (the
+      // module-level redisMock used by every other test in this file is
+      // fully hand-mocked and shared, so a real per-test instance is used
+      // here instead).
+      const concurrentService = new NonceService();
+
+      // 10 distinct investor addresses — each represents a different real
+      // user's own wallet, which is the actual fix for #116. Real Keypairs
+      // are used (not synthetic strings) because sync() round-trips each
+      // address through Address.fromString().
+      const investors = Array.from({ length: 10 }, () => Keypair.random().publicKey());
+
+      // Every address is brand-new on-chain (nonce 0), matching the seed
+      // scenario used elsewhere in this file for a first-ever transaction.
+      getContractDataMock.mockRejectedValue(new Error('entry not found'));
+
+      // Fire all 10 "first subscribe" calls simultaneously.
+      const firstRoundNonces = await Promise.all(
+        investors.map((address) => concurrentService.next(CONTRACT, address)),
+      );
+
+      // Every investor's first nonce must be 0 (their own first-ever
+      // transaction against this contract) — no cross-investor collision.
+      expect(firstRoundNonces).toEqual(new Array(10).fill(0));
+
+      // Fire a second round concurrently to confirm nonces keep incrementing
+      // correctly per address rather than colliding or resetting.
+      const secondRoundNonces = await Promise.all(
+        investors.map((address) => concurrentService.next(CONTRACT, address)),
+      );
+      expect(secondRoundNonces).toEqual(new Array(10).fill(1));
+
+      // All 20 allocated (address, nonce) pairs must be unique — the direct
+      // definition of "no nonce collisions".
+      const allocated = investors.flatMap((address, i) => [
+        `${address}:${firstRoundNonces[i]}`,
+        `${address}:${secondRoundNonces[i]}`,
+      ]);
+      expect(new Set(allocated).size).toBe(allocated.length);
+    });
+  });
+
+  // ── RPC transport-error mirror-integrity tests (AC-1 through AC-5) ─────────
+
+  describe('sync() — transport RPC error: does NOT overwrite the Redis mirror', () => {
+    it('throws and never calls redis.set when getContractData fails with a transport error', async () => {
+      // Simulate a network-level RPC failure (not "entry not found").
+      getContractDataMock.mockRejectedValueOnce(new Error('connect ECONNREFUSED 127.0.0.1:8000'));
+
+      await expect(service.sync(CONTRACT, ADDRESS)).rejects.toThrow(
+        'connect ECONNREFUSED',
+      );
+
+      // redis.set must NOT have been called — the mirror must remain intact.
+      expect(redisMock.set).not.toHaveBeenCalled();
+    });
+
+    it('throws and never calls redis.set when getContractData returns a 5xx-style error', async () => {
+      getContractDataMock.mockRejectedValueOnce(new Error('Request failed with status code 503'));
+
+      await expect(service.sync(CONTRACT, ADDRESS)).rejects.toThrow(
+        'status code 503',
+      );
+
+      expect(redisMock.set).not.toHaveBeenCalled();
+    });
+
+    it('throws and never calls redis.set on an RPC timeout', async () => {
+      getContractDataMock.mockRejectedValueOnce(new Error('timeout of 5000ms exceeded'));
+
+      await expect(service.sync(CONTRACT, ADDRESS)).rejects.toThrow(
+        'timeout',
+      );
+
+      expect(redisMock.set).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('next() — RPC transport error during sync: throws and does not corrupt mirror', () => {
+    it('propagates the RPC error and does not emit nonce 0 when sync() throws on transport error', async () => {
+      // Nonce key absent → triggers syncWithLock() → sync() → getContractData fails.
+      redisMock.exists.mockResolvedValueOnce(0);
+      // Lock acquired successfully.
+      redisMock.set.mockResolvedValueOnce('OK');
+      // Simulate transient RPC failure.
+      getContractDataMock.mockRejectedValueOnce(new Error('RPC node unreachable'));
+      // Lock release eval succeeds.
+      redisMock.eval.mockResolvedValueOnce(1);
+
+      // next() must throw — not return a nonce.
+      await expect(service.next(CONTRACT, ADDRESS)).rejects.toThrow(
+        'RPC node unreachable',
+      );
+
+      // Redis INCR must NOT have been called — no nonce was emitted.
+      // The eval call count should be exactly 1 (the lock release), not 2.
+      const incrCallMade = redisMock.eval.mock.calls.some(
+        ([script]: [string]) => script?.includes('INCR'),
+      );
+      expect(incrCallMade).toBe(false);
+
+      // redis.set (used by sync() to write the mirror) must not have been
+      // called with the nonce key — the mirror must remain absent/unchanged.
+      const mirrorWritten = redisMock.set.mock.calls.some(
+        ([k]: [string]) => k === `nonce:${CONTRACT}:${ADDRESS}`,
+      );
+      expect(mirrorWritten).toBe(false);
+    });
+  });
+
+  describe('next() — key already present: RPC transport error during forced sync does not overwrite mirror', () => {
+    it('preserves the existing mirror value when Redis INCR fails and on-chain sync also fails', async () => {
+      // Key is present (seeded from a previous successful sync at nonce 42).
+      redisMock.exists.mockResolvedValueOnce(1);
+      // INCR+EXPIRE Lua script fails (transient Redis outage).
+      redisMock.eval.mockRejectedValueOnce(new Error('redis connection lost'));
+      // On-chain sync also fails with an RPC error — the mirror must NOT be
+      // overwritten with 0; next() must throw instead.
+      getContractDataMock.mockRejectedValueOnce(new Error('RPC timeout'));
+
+      await expect(service.next(CONTRACT, ADDRESS)).rejects.toThrow(
+        'RPC timeout',
+      );
+
+      // sync() must have been attempted (the Redis-INCR fallback path calls it).
+      expect(getContractDataMock).toHaveBeenCalledTimes(1);
+
+      // redis.set must NOT have been called — the pre-existing mirror at 42
+      // must remain untouched.
+      expect(redisMock.set).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('next() — concurrent calls: waiter surfaces error when lock holder\'s sync fails', () => {
+    it('throws InternalServerErrorException when the key is never seeded because the lock holder sync failed', async () => {
+      // Both callers see the key as absent.
+      // After the lock holder's sync fails, the key is still absent for the
+      // waiter's poll loop.
+      redisMock.exists.mockResolvedValue(0); // initial check + all polls return 0
+
+      // Caller A wins the lock; caller B does not.
+      redisMock.set
+        .mockResolvedValueOnce('OK')   // caller A acquires lock
+        .mockResolvedValueOnce(null);  // caller B does not acquire lock
+
+      // Lock holder (caller A) encounters an RPC transport error.
+      getContractDataMock.mockRejectedValueOnce(new Error('DNS lookup failed'));
+
+      // Lock release eval succeeds for caller A.
+      redisMock.eval.mockResolvedValueOnce(1);
+
+      jest.useFakeTimers();
+
+      const errorsA: unknown[] = [];
+      const errorsB: unknown[] = [];
+
+      const promiseA = service.next(CONTRACT, ADDRESS).catch((e) => errorsA.push(e));
+      const promiseB = service.next(CONTRACT, ADDRESS).catch((e) => errorsB.push(e));
+
+      // Advance time past the lock wait timeout so caller B's poll loop
+      // also times out, preventing the test from hanging.
+      await jest.advanceTimersByTimeAsync(5_000);
+
+      await Promise.all([promiseA, promiseB]);
+
+      jest.useRealTimers();
+
+      // Caller A must have received the RPC error (propagated from sync()).
+      expect(errorsA).toHaveLength(1);
+      expect((errorsA[0] as Error).message).toMatch(/DNS lookup failed/);
+
+      // Caller B must have received a timeout error (the key was never seeded).
+      expect(errorsB).toHaveLength(1);
+      expect(errorsB[0]).toBeInstanceOf(InternalServerErrorException);
     });
   });
 });

@@ -13,14 +13,16 @@ fi
 # ── Configuration ───────────────────────────────────────────────
 NETWORK=testnet
 ADMIN_ADDRESS="${STELLAR_PUBLIC_KEY:?STELLAR_PUBLIC_KEY not set}"
+SOURCE_ACCOUNT="${SOROBAN_SOURCE_ACCOUNT:-${ADMIN_ADDRESS}}"
 CONTRACTS=(
   "shared"
   "project-registry"
   "bond-issuer"
-  "coupon-engine"
   "oracle-consumer"
+  "coupon-engine"
   "dex-router"
   "credit-retirement"
+  "governance"
 )
 
 # Keep these mappings compatible with the Bash 3.2 version shipped by macOS.
@@ -28,11 +30,12 @@ package_for_contract() {
   case "$1" in
     shared) echo "nbbs-shared" ;;
     project-registry) echo "nbbs-project-registry" ;;
-    bond-issuer) echo "nbbs-bonds" ;;
-    coupon-engine) echo "nbbs-coupon-engine" ;;
+    bond-issuer) echo "nbbs-bond-issuer" ;;
     oracle-consumer) echo "nbbs-oracle-consumer" ;;
+    coupon-engine) echo "nbbs-coupon-engine" ;;
     dex-router) echo "nbbs-dex-router" ;;
     credit-retirement) echo "nbbs-credit-retirement" ;;
+    governance) echo "nbbs-governance" ;;
     *) return 1 ;;
   esac
 }
@@ -41,10 +44,11 @@ env_key_for_contract() {
   case "$1" in
     project-registry) echo "PROJECT_REGISTRY_ADDRESS" ;;
     bond-issuer) echo "BOND_ISSUER_ADDRESS" ;;
-    coupon-engine) echo "COUPON_ENGINE_ADDRESS" ;;
     oracle-consumer) echo "ORACLE_CONSUMER_ADDRESS" ;;
+    coupon-engine) echo "COUPON_ENGINE_ADDRESS" ;;
     dex-router) echo "DEX_ROUTER_ADDRESS" ;;
     credit-retirement) echo "CREDIT_RETIREMENT_ADDRESS" ;;
+    governance) echo "GOVERNANCE_ADDRESS" ;;
     *) return 1 ;;
   esac
 }
@@ -81,14 +85,14 @@ echo ""
 for contract in "${CONTRACTS[@]}"; do
   pkg="$(package_for_contract "$contract")"
   wasm_name="${contract//-/_}"
-  wasm="target/wasm32-unknown-unknown/release/nbbs_${wasm_name}.wasm"
+  wasm="contracts/target/wasm32v1-none/release/nbbs_${wasm_name}.wasm"
 
   echo "── ${contract} ──"
 
   # Skip shared — it's a library, not deployable
   if [ "$contract" = "shared" ]; then
     echo "  ↪ Building shared library..."
-    (cd contracts && soroban contract build --package "$pkg")
+    (cd contracts && cargo build --release --package "$pkg")
     echo "  ✓ Done (library only, no deployment)"
     echo ""
     continue
@@ -96,29 +100,46 @@ for contract in "${CONTRACTS[@]}"; do
 
   echo "  Building..."
   (cd contracts && soroban contract build --package "$pkg")
+  if [ ! -f "$wasm" ]; then
+    wasm="contracts/target/wasm32-unknown-unknown/release/nbbs_${wasm_name}.wasm"
+  fi
 
-  echo "  Deploying..."
-  address=$(soroban contract deploy \
-    --wasm "contracts/${wasm}" \
-    --network "$NETWORK")
-
-  echo "  Address: ${address}"
-
-  echo "  Initializing..."
-  constructor_args=(--arg "$ADMIN_ADDRESS")
+  constructor_args=(--admin "$ADMIN_ADDRESS")
   case "$contract" in
+    coupon-engine)
+      constructor_args+=(
+        --bond_issuer_address "$(get_env_value BOND_ISSUER_ADDRESS)"
+        --oracle_consumer_address "$(get_env_value ORACLE_CONSUMER_ADDRESS)"
+        --project_registry_address "$(get_env_value PROJECT_REGISTRY_ADDRESS)"
+      )
+      ;;
     dex-router|credit-retirement)
       constructor_args+=(
-        --arg "$(get_env_value BOND_ISSUER_ADDRESS)"
-        --arg "$(get_env_value COUPON_ENGINE_ADDRESS)"
+        --bond_issuer_address "$(get_env_value BOND_ISSUER_ADDRESS)"
+        --coupon_engine_address "$(get_env_value COUPON_ENGINE_ADDRESS)"
+      )
+      ;;
+    governance)
+      GOV_SIGNERS="${GOVERNANCE_SIGNERS:-[\"${ADMIN_ADDRESS}\"]}"
+      GOV_THRESHOLD="${GOVERNANCE_THRESHOLD:-1}"
+      GOV_TIMELOCK="${GOVERNANCE_TIMELOCK_SECONDS:-86400}"
+      constructor_args=(
+        --signers "$GOV_SIGNERS"
+        --threshold "$GOV_THRESHOLD"
+        --timelock_seconds "$GOV_TIMELOCK"
+        --allowed_calls "[]"
       )
       ;;
   esac
-  soroban contract invoke \
-    --id "$address" \
-    --fn __constructor \
-    "${constructor_args[@]}" \
-    --network "$NETWORK"
+
+  echo "  Deploying & initializing..."
+  address=$(soroban contract deploy \
+    --wasm "$wasm" \
+    --source-account "$SOURCE_ACCOUNT" \
+    --network "$NETWORK" \
+    -- "${constructor_args[@]}")
+
+  echo "  Address: ${address}"
 
   # Persist only after deployment and initialization both succeed.
   env_key="$(env_key_for_contract "$contract")"
@@ -128,27 +149,38 @@ for contract in "${CONTRACTS[@]}"; do
   echo ""
 done
 
-# Wire the oracle and registry together before either contract consumes an
-# admin nonce. Oracle submissions trust only this configured registry, while
-# rejected report challenges may call back through the configured oracle id.
+# Wire cross-contract references before any admin nonce is consumed elsewhere.
 PROJECT_REGISTRY_ADDRESS="$(get_env_value PROJECT_REGISTRY_ADDRESS)"
 ORACLE_CONSUMER_ADDRESS="$(get_env_value ORACLE_CONSUMER_ADDRESS)"
+COUPON_ENGINE_ADDRESS="$(get_env_value COUPON_ENGINE_ADDRESS)"
+CREDIT_RETIREMENT_ADDRESS="$(get_env_value CREDIT_RETIREMENT_ADDRESS)"
 
 soroban contract invoke \
   --id "$ORACLE_CONSUMER_ADDRESS" \
-  --fn set_project_registry \
-  --arg "$ADMIN_ADDRESS" \
-  --arg "$PROJECT_REGISTRY_ADDRESS" \
-  --arg 0 \
-  --network "$NETWORK"
+  --source-account "$SOURCE_ACCOUNT" \
+  --network "$NETWORK" \
+  -- set_project_registry \
+  --caller "$ADMIN_ADDRESS" \
+  --registry_id "$PROJECT_REGISTRY_ADDRESS" \
+  --nonce 0
 
 soroban contract invoke \
   --id "$PROJECT_REGISTRY_ADDRESS" \
-  --fn set_oracle_consumer \
-  --arg "$ADMIN_ADDRESS" \
-  --arg "$ORACLE_CONSUMER_ADDRESS" \
-  --arg 0 \
-  --network "$NETWORK"
+  --source-account "$SOURCE_ACCOUNT" \
+  --network "$NETWORK" \
+  -- set_oracle_consumer \
+  --caller "$ADMIN_ADDRESS" \
+  --oracle_consumer_id "$ORACLE_CONSUMER_ADDRESS" \
+  --nonce 0
+
+soroban contract invoke \
+  --id "$COUPON_ENGINE_ADDRESS" \
+  --source-account "$SOURCE_ACCOUNT" \
+  --network "$NETWORK" \
+  -- register_deduct_caller \
+  --caller "$ADMIN_ADDRESS" \
+  --deduct_caller "$CREDIT_RETIREMENT_ADDRESS" \
+  --nonce 0
 
 # ── Summary ─────────────────────────────────────────────────────
 echo "══════════════════════════════════════════════════════════════"

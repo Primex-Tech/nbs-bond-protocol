@@ -1,14 +1,16 @@
-import { IsEnum, IsNumber, IsPositive, IsOptional } from 'class-validator';
+import { IsEnum, IsNumber, IsPositive, IsString, IsNotEmpty } from 'class-validator';
 
-export class DepositQuoteDto {
+export class PrepareDepositQuoteDto {
   @IsEnum(['USDC', 'XLM'])
   asset: 'USDC' | 'XLM';
 
   @IsNumber()
   @IsPositive()
   amount: number;
+}
 
-  @IsNumber()
-  @IsOptional()
-  nonce?: number;
+export class DepositQuoteDto extends PrepareDepositQuoteDto {
+  @IsString()
+  @IsNotEmpty()
+  signedTxXdr: string;
 }

@@ -25,14 +25,14 @@ This project is governed by the [Code of Conduct](CODE_OF_CONDUCT.md). All parti
 
 - **Node.js** `v18+` and **npm** `v9+`
 - **Rust** (stable toolchain) and **Cargo**
-- **Soroban CLI** — `cargo install --locked soroban-cli`
+- **Soroban CLI / Stellar CLI** — `cargo install --locked soroban-cli` or [Stellar CLI](https://developers.stellar.org/docs/tools/developer-tools/cli/stellar-cli)
 - A funded **Stellar testnet account**
 
 ### Local Setup
 
 ```bash
 # Clone the repository
-git clone https://github.com/your-org/nbs-bond-protocol.git
+git clone https://github.com/nbs-bond/nbs-bond-protocol.git
 cd nbs-bond-protocol
 
 # Copy environment template
@@ -58,6 +58,8 @@ nbs-bond-protocol/
 │   ├── dex-router/
 │   ├── project-registry/
 │   ├── credit-retirement/
+│   ├── governance/
+│   ├── tests/            # Cross-contract integration tests
 │   └── shared/           # Shared types and errors
 ├── api/                  # NestJS backend
 │   └── src/
@@ -65,8 +67,12 @@ nbs-bond-protocol/
 │       ├── oracle/
 │       ├── projects/
 │       ├── marketplace/
+│       ├── governance/
+│       ├── retirements/
 │       ├── auth/
-│       └── stellar/
+│       ├── stellar/
+│       ├── database/
+│       └── common/
 ├── frontend/             # Angular application
 ├── oracle/               # Oracle adapter scripts
 ├── ipfs/                 # IPFS utilities & schemas
@@ -133,8 +139,8 @@ chore(ci): add cargo-audit to workflow
 
 ```bash
 cd contracts
-cargo test                    # All contracts
-cargo test -p bond-issuer     # Single contract
+cargo test                         # All contracts
+cargo test -p nbbs-bond-issuer     # Single contract
 cargo test -- --nocapture     # With output
 ```
 
@@ -207,9 +213,9 @@ Use the [Feature Request template](.github/ISSUE_TEMPLATE/feature_request.md). I
 
 ## Getting Help
 
-- Check existing [issues](https://github.com/your-org/nbs-bond-protocol/issues) and [discussions](https://github.com/your-org/nbs-bond-protocol/discussions)
+- Check existing [issues](https://github.com/nbs-bond/nbs-bond-protocol/issues) and [discussions](https://github.com/nbs-bond/nbs-bond-protocol/discussions)
 - Review [docs/](./docs/) for architecture and design details
-- Open a [discussion](https://github.com/your-org/nbs-bond-protocol/discussions) for questions
+- Open a [discussion](https://github.com/nbs-bond/nbs-bond-protocol/discussions) for questions
 
 ---
 

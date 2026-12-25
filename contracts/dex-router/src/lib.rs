@@ -1,6 +1,6 @@
 #![no_std]
 #![allow(deprecated)]
-use soroban_sdk::{contract, contractimpl, contracttype, vec, Address, Env, IntoVal, Symbol, Vec};
+use soroban_sdk::{contract, contractimpl, contracttype, token, vec, Address, Env, IntoVal, Symbol, Vec};
 use nbbs_shared::DEXError;
 
 // Persistent-storage TTL constants (in ledgers).
@@ -21,6 +21,7 @@ pub enum DataKey {
     CouponEngineAddress,
     Balance(Symbol, Address),
     Nonce(Address),
+    QuoteToken(Symbol),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -367,7 +368,19 @@ impl DEXRouter {
             .get(&DataKey::BondIssuerAddress)
             .ok_or(DEXError::NotInitialized)?;
 
-        env.invoke_contract::<()>(
+        // Fetch the seller's current transfer nonce from BondIssuer so it can
+        // be passed as the nonce argument to `transfer`.  This extra read is
+        // necessary because nonces live in BondIssuer's storage, not here.
+        let seller_nonce: u64 = env.invoke_contract(
+            &bond_issuer,
+            &Symbol::new(&env, "get_nonce"),
+            vec![
+                &env,
+                order.seller.clone().into_val(&env),
+            ],
+        );
+
+        match env.try_invoke_contract::<(), nbbs_shared::BondError>(
             &bond_issuer,
             &Symbol::new(&env, "transfer"),
             vec![
@@ -376,8 +389,15 @@ impl DEXRouter {
                 buyer.clone().into_val(&env),
                 order.bond_id.into_val(&env),
                 amount.into_val(&env),
+                seller_nonce.into_val(&env),
             ],
-        );
+        ) {
+            Ok(Ok(())) => {}
+            Err(Ok(nbbs_shared::BondError::InvalidNonce)) => {
+                return Err(DEXError::InvalidNonce);
+            }
+            _ => return Err(DEXError::InsufficientBalance),
+        }
 
         if amount == order.amount {
             order.status = OrderStatus::Filled;
@@ -427,6 +447,18 @@ impl DEXRouter {
         let new_balance = balance.checked_add(amount).ok_or(DEXError::Overflow)?;
         set_balance(&env, &caller, &quote_asset, new_balance);
 
+        if let Some(quote_token) = env
+            .storage()
+            .instance()
+            .get::<DataKey, Address>(&DataKey::QuoteToken(quote_asset.clone()))
+        {
+            token::Client::new(&env, &quote_token).transfer(
+                &caller,
+                env.current_contract_address(),
+                &amount,
+            );
+        }
+
         env.events().publish(
             (Symbol::new(&env, "quote_deposited"),),
             (caller, quote_asset, amount),
@@ -459,6 +491,18 @@ impl DEXRouter {
             return Err(DEXError::InsufficientFunds);
         }
         set_balance(&env, &caller, &quote_asset, balance - amount);
+
+        if let Some(quote_token) = env
+            .storage()
+            .instance()
+            .get::<DataKey, Address>(&DataKey::QuoteToken(quote_asset.clone()))
+        {
+            token::Client::new(&env, &quote_token).transfer(
+                &env.current_contract_address(),
+                &caller,
+                &amount,
+            );
+        }
 
         env.events().publish(
             (Symbol::new(&env, "quote_withdrawn"),),
@@ -699,6 +743,42 @@ impl DEXRouter {
         );
 
         Ok(cleaned)
+    }
+
+    /// Configure the optional SAC / SEP-41 token address backing a quote asset
+    /// symbol (e.g. `USDC`) for `deposit_quote` / `withdraw_quote`.
+    pub fn set_quote_token(
+        env: Env,
+        caller: Address,
+        quote_asset: Symbol,
+        token: Address,
+        nonce: u64,
+    ) -> Result<(), DEXError> {
+        caller.require_auth();
+        require_admin(&env, &caller)?;
+
+        let expected_nonce = get_nonce(&env, &caller);
+        if nonce != expected_nonce {
+            return Err(DEXError::InvalidNonce);
+        }
+        set_nonce(&env, &caller, expected_nonce + 1);
+
+        env.storage()
+            .instance()
+            .set(&DataKey::QuoteToken(quote_asset.clone()), &token);
+
+        env.events().publish(
+            (Symbol::new(&env, "quote_token_set"),),
+            (quote_asset, token),
+        );
+
+        Ok(())
+    }
+
+    pub fn get_quote_token(env: Env, quote_asset: Symbol) -> Option<Address> {
+        env.storage()
+            .instance()
+            .get(&DataKey::QuoteToken(quote_asset))
     }
 }
 
@@ -993,7 +1073,7 @@ mod test {
             &0,
         );
 
-        issuer_client.transfer(&seller, &third_party, &bond_id, &1_000);
+        issuer_client.transfer(&seller, &third_party, &bond_id, &1_000, &1);
 
         client.deposit_quote(&buyer, &Symbol::new(&env, "USDC"), &100_000i128, &0);
 
@@ -1055,7 +1135,7 @@ mod test {
 
         // Sell enough to deplete below the listed amount before the buyer
         // attempts the purchase.
-        issuer_client.transfer(&seller, &third_party, &bond_id, &1_500);
+        issuer_client.transfer(&seller, &third_party, &bond_id, &1_500, &1);
         assert_eq!(issuer_client.get_holder_balance(&bond_id, &seller), 500);
 
         client.deposit_quote(&buyer, &Symbol::new(&env, "USDC"), &100_000i128, &0);
@@ -1065,7 +1145,7 @@ mod test {
 
         // The seller replenishes their holdings before the buyer retries with
         // the same (rolled-back) nonce.
-        issuer_client.transfer(&third_party, &seller, &bond_id, &500);
+        issuer_client.transfer(&third_party, &seller, &bond_id, &500, &0);
 
         client.execute_purchase(&buyer, &order_id, &100i128, &1_000i128, &1);
 
@@ -1996,5 +2076,43 @@ mod test {
             assert_eq!(o.bond_id, bond_id);
             assert_eq!(o.status, OrderStatus::Open);
         }
+    }
+
+    #[test]
+    fn test_sac_quote_token_settlement_on_deposit_and_withdraw() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let admin = Address::generate(&env);
+        let trader = Address::generate(&env);
+        let token_admin = Address::generate(&env);
+        let usdc_sym = Symbol::new(&env, "USDC");
+
+        let sac = env.register_stellar_asset_contract_v2(token_admin);
+        let token_addr = sac.address();
+        let sac_admin = soroban_sdk::token::StellarAssetClient::new(&env, &token_addr);
+        let token_client = soroban_sdk::token::Client::new(&env, &token_addr);
+
+        let bond_issuer_addr = Address::generate(&env);
+        let coupon_engine_addr = Address::generate(&env);
+        let contract_id = env.register(
+            DEXRouter,
+            (admin.clone(), bond_issuer_addr, coupon_engine_addr),
+        );
+        let client = DEXRouterClient::new(&env, &contract_id);
+
+        client.set_quote_token(&admin, &usdc_sym, &token_addr, &0);
+        assert_eq!(client.get_quote_token(&usdc_sym), Some(token_addr.clone()));
+
+        sac_admin.mint(&trader, &1000);
+        client.deposit_quote(&trader, &usdc_sym, &400, &0);
+        assert_eq!(token_client.balance(&trader), 600);
+        assert_eq!(token_client.balance(&contract_id), 400);
+        assert_eq!(client.get_quote_balance(&trader, &usdc_sym), 400);
+
+        client.withdraw_quote(&trader, &usdc_sym, &150, &1);
+        assert_eq!(token_client.balance(&trader), 750);
+        assert_eq!(token_client.balance(&contract_id), 250);
+        assert_eq!(client.get_quote_balance(&trader, &usdc_sym), 250);
     }
 }

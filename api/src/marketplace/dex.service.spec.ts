@@ -1,4 +1,5 @@
 import { Test } from '@nestjs/testing';
+import { HttpException, HttpStatus } from '@nestjs/common';
 import { nativeToScVal, scValToNative, xdr } from '@stellar/stellar-sdk';
 import { validate } from 'class-validator';
 import { plainToInstance } from 'class-transformer';
@@ -6,16 +7,21 @@ import { DexService } from './dex.service';
 import { ContractService } from '../stellar/contract.service';
 import { StellarService } from '../stellar/stellar.service';
 import { NonceService } from '../common/services/nonce.service';
-import { ListBondDto } from './dto/list-bond.dto';
+import { ListBondDto, PrepareListBondDto } from './dto/list-bond.dto';
 import { OrderStatus, OrderResponse } from './interfaces/marketplace.interface';
 
 describe('DexService', () => {
   let service: DexService;
-  let contractService: { simulateCall: jest.Mock; invokeContractMethod: jest.Mock };
+  let contractService: {
+    simulateCall: jest.Mock;
+    prepareTransaction: jest.Mock;
+    submitSignedTransaction: jest.Mock;
+  };
   let redisMock: any;
 
   const simulateCallMock = jest.fn();
-  const invokeContractMethodMock = jest.fn();
+  const prepareTransactionMock = jest.fn();
+  const submitSignedTransactionMock = jest.fn();
   const nonceNextMock = jest.fn().mockResolvedValue(0);
   const nonceSyncMock = jest.fn().mockResolvedValue(0);
 
@@ -56,7 +62,8 @@ describe('DexService', () => {
   beforeAll(async () => {
     contractService = {
       simulateCall: simulateCallMock,
-      invokeContractMethod: invokeContractMethodMock,
+      prepareTransaction: prepareTransactionMock,
+      submitSignedTransaction: submitSignedTransactionMock,
     };
 
     const moduleRef = await Test.createTestingModule({
@@ -114,6 +121,7 @@ describe('DexService', () => {
       amount: 100,
       pricePerToken: 10,
       quoteAsset: 'USDC',
+      signedTxXdr: 'SIGNED_XDR',
     };
 
     async function getErrors(plain: Record<string, unknown>) {
@@ -185,14 +193,9 @@ describe('DexService', () => {
   // ---------------------------------------------------------------------------
 
   describe('listBondTokens', () => {
-    /**
-     * Set up mocks for a successful listing call.
-     * - invokeContractMethod resolves with an orderId wrapped in a u64 ScVal.
-     * - getOrder is spied on to return a stub order without needing a real
-     *   Stellar ScVal for the mixed-type order struct.
-     */
     function setupMocksForListing(orderId = 1): jest.SpyInstance {
-      invokeContractMethodMock.mockResolvedValue({
+      prepareTransactionMock.mockResolvedValue({ xdr: 'UNSIGNED_XDR', nonce: 0 });
+      submitSignedTransactionMock.mockResolvedValue({
         result: nativeToScVal(BigInt(orderId), { type: 'u64' }),
         transactionHash: 'txhash',
         successful: true,
@@ -203,9 +206,9 @@ describe('DexService', () => {
       });
     }
 
-    /** Extract the expiresAfterSeconds ScVal argument passed to invokeContractMethod */
+    /** Extract the expiresAfterSeconds ScVal argument passed to prepareTransaction */
     function extractExpiryArg(): bigint {
-      const args: any[] = invokeContractMethodMock.mock.calls[0][3];
+      const args: any[] = prepareTransactionMock.mock.calls[0][3];
       // args: [seller, bondId, amount, pricePerToken, quoteAsset, expiresAfterSeconds]
       const expiryScVal = args[5];
       return scValToNative(expiryScVal) as bigint;
@@ -214,7 +217,7 @@ describe('DexService', () => {
     it('passes the provided expiresAfterSeconds to list_bond_tokens', async () => {
       setupMocksForListing();
 
-      const dto: ListBondDto = {
+      const dto: PrepareListBondDto = {
         bondId: 1,
         amount: 100,
         pricePerToken: 10,
@@ -222,12 +225,12 @@ describe('DexService', () => {
         expiresAfterSeconds: 3600,
       };
 
-      await service.listBondTokens(dto, SELLER);
+      await service.prepareListBondTokens(dto, SELLER);
 
-      expect(invokeContractMethodMock).toHaveBeenCalledWith(
+      expect(prepareTransactionMock).toHaveBeenCalledWith(
         expect.any(String),
         'list_bond_tokens',
-        expect.any(String),
+        SELLER,
         expect.any(Array),
         0,
       );
@@ -238,15 +241,14 @@ describe('DexService', () => {
     it('passes the default 86400 when expiresAfterSeconds is not provided', async () => {
       setupMocksForListing();
 
-      // Simulate what the ValidationPipe does: plainToInstance applies the class default
-      const dto = plainToInstance(ListBondDto, {
+      const dto = plainToInstance(PrepareListBondDto, {
         bondId: 1,
         amount: 100,
         pricePerToken: 10,
         quoteAsset: 'USDC',
       });
 
-      await service.listBondTokens(dto, SELLER);
+      await service.prepareListBondTokens(dto, SELLER);
 
       expect(extractExpiryArg()).toBe(BigInt(86400));
     });
@@ -254,7 +256,7 @@ describe('DexService', () => {
     it('passes 2592000 (maximum) without modification', async () => {
       setupMocksForListing();
 
-      const dto: ListBondDto = {
+      const dto: PrepareListBondDto = {
         bondId: 1,
         amount: 100,
         pricePerToken: 10,
@@ -262,7 +264,7 @@ describe('DexService', () => {
         expiresAfterSeconds: 2592000,
       };
 
-      await service.listBondTokens(dto, SELLER);
+      await service.prepareListBondTokens(dto, SELLER);
 
       expect(extractExpiryArg()).toBe(BigInt(2592000));
     });
@@ -270,7 +272,7 @@ describe('DexService', () => {
     it('passes 1 (minimum valid) to DEXRouter without modification', async () => {
       setupMocksForListing();
 
-      const dto: ListBondDto = {
+      const dto: PrepareListBondDto = {
         bondId: 1,
         amount: 100,
         pricePerToken: 10,
@@ -278,7 +280,7 @@ describe('DexService', () => {
         expiresAfterSeconds: 1,
       };
 
-      await service.listBondTokens(dto, SELLER);
+      await service.prepareListBondTokens(dto, SELLER);
 
       expect(extractExpiryArg()).toBe(BigInt(1));
     });
@@ -292,6 +294,7 @@ describe('DexService', () => {
         pricePerToken: 25,
         quoteAsset: 'USDC',
         expiresAfterSeconds: 86400,
+        signedTxXdr: 'SIGNED_XDR',
       };
 
       const result = await service.listBondTokens(dto, SELLER);
@@ -303,7 +306,7 @@ describe('DexService', () => {
     it('does NOT override a provided expiry with the legacy 604800 fallback', async () => {
       setupMocksForListing();
 
-      const dto: ListBondDto = {
+      const dto: PrepareListBondDto = {
         bondId: 1,
         amount: 50,
         pricePerToken: 5,
@@ -311,7 +314,7 @@ describe('DexService', () => {
         expiresAfterSeconds: 7200,
       };
 
-      await service.listBondTokens(dto, SELLER);
+      await service.prepareListBondTokens(dto, SELLER);
 
       // Must NOT be 604800 (the old incorrect default)
       expect(extractExpiryArg()).not.toBe(BigInt(604800));
@@ -417,14 +420,14 @@ describe('DexService', () => {
     const address = SELLER;
 
     it('calls deposit_quote and returns the new balance', async () => {
-      invokeContractMethodMock.mockResolvedValue({
+      submitSignedTransactionMock.mockResolvedValue({
         transactionHash: 'abc123',
         successful: true,
       });
       simulateCallMock.mockResolvedValue(nativeToScVal(BigInt(11_000), { type: 'i128' }));
 
       await expect(
-        service.depositQuote({ asset: 'USDC', amount: 1000 }, address),
+        service.depositQuote({ asset: 'USDC', amount: 1000, signedTxXdr: 'SIGNED_XDR' }, address),
       ).resolves.toEqual({
         address,
         asset: 'USDC',
@@ -433,12 +436,11 @@ describe('DexService', () => {
         transactionHash: 'abc123',
       });
 
-      expect(invokeContractMethodMock).toHaveBeenCalledWith(
+      expect(submitSignedTransactionMock).toHaveBeenCalledWith(
+        'SIGNED_XDR',
         expect.any(String),
         'deposit_quote',
-        expect.any(String),
-        expect.any(Array),
-        0,
+        address,
       );
     });
   });
@@ -451,14 +453,14 @@ describe('DexService', () => {
     const address = SELLER;
 
     it('calls withdraw_quote and returns the new balance', async () => {
-      invokeContractMethodMock.mockResolvedValue({
+      submitSignedTransactionMock.mockResolvedValue({
         transactionHash: 'def456',
         successful: true,
       });
       simulateCallMock.mockResolvedValue(nativeToScVal(BigInt(4_500), { type: 'i128' }));
 
       await expect(
-        service.withdrawQuote({ asset: 'XLM', amount: 500 }, address),
+        service.withdrawQuote({ asset: 'XLM', amount: 500, signedTxXdr: 'SIGNED_XDR' }, address),
       ).resolves.toEqual({
         address,
         asset: 'XLM',
@@ -467,12 +469,11 @@ describe('DexService', () => {
         transactionHash: 'def456',
       });
 
-      expect(invokeContractMethodMock).toHaveBeenCalledWith(
+      expect(submitSignedTransactionMock).toHaveBeenCalledWith(
+        'SIGNED_XDR',
         expect.any(String),
         'withdraw_quote',
-        expect.any(String),
-        expect.any(Array),
-        0,
+        address,
       );
     });
   });
@@ -490,11 +491,11 @@ describe('DexService', () => {
         balance: 1_000, // proceeds for 100 @ 10 = 1_000
       });
       if (depletionErrorMessage) {
-        invokeContractMethodMock.mockRejectedValue(
+        submitSignedTransactionMock.mockRejectedValue(
           new Error(depletionErrorMessage),
         );
       } else {
-        invokeContractMethodMock.mockResolvedValue({
+        submitSignedTransactionMock.mockResolvedValue({
           result: nativeToScVal(true),
           transactionHash: 'txhash',
           successful: true,
@@ -507,7 +508,7 @@ describe('DexService', () => {
         'Transaction simulation failed: Error(Contract, #12) (contract error code 12)',
       );
 
-      const dto = { orderId: 1, maxPrice: 100, amount: 100 };
+      const dto = { orderId: 1, maxPrice: 100, amount: 100, signedTxXdr: 'SIGNED_XDR' };
 
       await expect(service.buyBondTokens(dto, SELLER)).rejects.toMatchObject({
         status: 409,
@@ -524,12 +525,12 @@ describe('DexService', () => {
         'Transaction simulation failed: Error(Contract, #12) (contract error code 12)',
       );
 
-      const dto = { orderId: 1, maxPrice: 100, amount: 100 };
+      const dto = { orderId: 1, maxPrice: 100, amount: 100, signedTxXdr: 'SIGNED_XDR' };
 
       await service.buyBondTokens(dto, SELLER).catch(() => undefined);
       expect(nonceSyncMock).toHaveBeenCalledWith(
         expect.any(String),
-        ADMIN_PUBLIC_KEY,
+        SELLER,
       );
     });
 
@@ -541,13 +542,120 @@ describe('DexService', () => {
         balance: 0,
       });
 
-      const dto = { orderId: 1, maxPrice: 100, amount: 100 };
+      const dto = { orderId: 1, maxPrice: 100, amount: 100, signedTxXdr: 'SIGNED_XDR' };
 
       await expect(service.buyBondTokens(dto, SELLER)).rejects.toBeInstanceOf(
         Error,
       );
-      expect(invokeContractMethodMock).not.toHaveBeenCalled();
+      expect(submitSignedTransactionMock).not.toHaveBeenCalled();
       expect(nonceSyncMock).not.toHaveBeenCalled();
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // buyBondTokens — escrow pre-check boundary (dto.amount * order.pricePerToken
+  // vs. escrowed balance). The general "enough balance" / "not enough balance"
+  // cases were already covered elsewhere, but not the exact boundary where
+  // proceeds == balance, which is the case most likely to flip on an off-by-one
+  // if the `<` in `escrowed.balance < proceeds` were ever changed to `<=`.
+  // ---------------------------------------------------------------------------
+
+  describe('buyBondTokens — escrow boundary', () => {
+    const order = { ...STUB_ORDER, pricePerToken: 25 };
+    const dto = { orderId: 1, maxPrice: 25, amount: 8, signedTxXdr: 'SIGNED_XDR' }; // proceeds = 25 * 8 = 200
+
+    it('proceeds exactly equal to escrowed balance is allowed (boundary, not rejected)', async () => {
+      jest.spyOn(service, 'getOrder').mockResolvedValue(order);
+      jest.spyOn(service, 'getQuoteBalance').mockResolvedValue({
+        address: SELLER,
+        asset: 'USDC',
+        balance: 200, // == proceeds exactly
+      });
+      submitSignedTransactionMock.mockResolvedValue({
+        result: nativeToScVal(true),
+        transactionHash: 'txhash',
+        successful: true,
+      });
+
+      await expect(service.buyBondTokens(dto, SELLER)).resolves.toBeDefined();
+      expect(submitSignedTransactionMock).toHaveBeenCalled();
+    });
+
+    it('proceeds one unit over escrowed balance is rejected before touching the contract', async () => {
+      jest.spyOn(service, 'getOrder').mockResolvedValue(order);
+      jest.spyOn(service, 'getQuoteBalance').mockResolvedValue({
+        address: SELLER,
+        asset: 'USDC',
+        balance: 199, // == proceeds - 1
+      });
+
+      await expect(service.buyBondTokens(dto, SELLER)).rejects.toBeInstanceOf(
+        Error,
+      );
+      expect(submitSignedTransactionMock).not.toHaveBeenCalled();
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // mapDexError — buyBondTokens' catch handler translates on-chain DEXError
+  // codes into HTTP responses. Only the SellerBalanceDepleted (409) branch had
+  // coverage; the InsufficientFunds branch, the default/unmapped-code fallback,
+  // and the HttpException passthrough were untested.
+  // ---------------------------------------------------------------------------
+
+  describe('buyBondTokens — mapDexError translation', () => {
+    function setupForError(rejection: unknown): void {
+      jest.spyOn(service, 'getOrder').mockResolvedValue(STUB_ORDER);
+      jest.spyOn(service, 'getQuoteBalance').mockResolvedValue({
+        address: SELLER,
+        asset: 'USDC',
+        balance: 1_000, // proceeds for 100 @ 10 = 1_000, so the pre-check passes
+      });
+      submitSignedTransactionMock.mockRejectedValue(rejection);
+    }
+
+    it('maps DEXError code 10 (InsufficientFunds) to 402 Payment Required', async () => {
+      setupForError(
+        new Error('Transaction simulation failed: Error(Contract, #10) (contract error code 10)'),
+      );
+
+      const dto = { orderId: 1, maxPrice: 100, amount: 100, signedTxXdr: 'SIGNED_XDR' };
+
+      await expect(service.buyBondTokens(dto, SELLER)).rejects.toMatchObject({
+        status: HttpStatus.PAYMENT_REQUIRED,
+      });
+    });
+
+    it('falls back to BadRequestException for an unmapped DEXError code', async () => {
+      setupForError(
+        new Error('Transaction simulation failed: Error(Contract, #3) (contract error code 3)'),
+      );
+
+      const dto = { orderId: 1, maxPrice: 100, amount: 100, signedTxXdr: 'SIGNED_XDR' };
+
+      await expect(service.buyBondTokens(dto, SELLER)).rejects.toMatchObject({
+        status: HttpStatus.BAD_REQUEST,
+      });
+    });
+
+    it('falls back to BadRequestException for an error with no recognizable code', async () => {
+      setupForError(new Error('network timeout contacting horizon'));
+
+      const dto = { orderId: 1, maxPrice: 100, amount: 100, signedTxXdr: 'SIGNED_XDR' };
+
+      await expect(service.buyBondTokens(dto, SELLER)).rejects.toMatchObject({
+        status: HttpStatus.BAD_REQUEST,
+        message: 'network timeout contacting horizon',
+      });
+    });
+
+    it('passes an existing HttpException through unchanged instead of re-wrapping it', async () => {
+      const original = new HttpException('upstream rate limited', HttpStatus.TOO_MANY_REQUESTS);
+      setupForError(original);
+
+      const dto = { orderId: 1, maxPrice: 100, amount: 100, signedTxXdr: 'SIGNED_XDR' };
+
+      await expect(service.buyBondTokens(dto, SELLER)).rejects.toBe(original);
     });
   });
 
@@ -558,131 +666,106 @@ describe('DexService', () => {
   describe('nonce scoping', () => {
     beforeEach(() => {
       jest.clearAllMocks();
+      prepareTransactionMock.mockResolvedValue({ xdr: 'UNSIGNED_XDR', nonce: 0 });
     });
 
-    it('listBondTokens allocates nonce for admin signer, not seller', async () => {
-      invokeContractMethodMock.mockResolvedValue({
-        result: nativeToScVal(BigInt(1), { type: 'u64' }),
-        transactionHash: 'txhash',
-        successful: true,
-      });
-      jest.spyOn(service, 'getOrder').mockResolvedValue({ ...STUB_ORDER, id: 1 });
-
-      const dto: ListBondDto = {
+    it('prepareListBondTokens allocates nonce for seller, not admin signer', async () => {
+      const dto: PrepareListBondDto = {
         bondId: 1,
         amount: 100,
         pricePerToken: 10,
         quoteAsset: 'USDC',
       };
 
-      await service.listBondTokens(dto, SELLER);
+      await service.prepareListBondTokens(dto, SELLER);
 
       expect(nonceNextMock).toHaveBeenCalledWith(
         expect.any(String),
-        ADMIN_PUBLIC_KEY,
+        SELLER,
       );
       expect(nonceNextMock).not.toHaveBeenCalledWith(
         expect.any(String),
-        SELLER,
+        ADMIN_PUBLIC_KEY,
       );
     });
 
-    it('buyBondTokens allocates nonce for admin signer, not buyer', async () => {
+    it('prepareBuyBondTokens allocates nonce for buyer, not admin signer', async () => {
       jest.spyOn(service, 'getOrder').mockResolvedValue(STUB_ORDER);
       jest.spyOn(service, 'getQuoteBalance').mockResolvedValue({
         address: SELLER,
         asset: 'USDC',
         balance: 1_000,
-      });
-      invokeContractMethodMock.mockResolvedValue({
-        result: nativeToScVal(true),
-        transactionHash: 'txhash',
-        successful: true,
       });
 
       const dto = { orderId: 1, maxPrice: 100, amount: 100 };
-      await service.buyBondTokens(dto, SELLER);
+      await service.prepareBuyBondTokens(dto, SELLER);
 
       expect(nonceNextMock).toHaveBeenCalledWith(
         expect.any(String),
-        ADMIN_PUBLIC_KEY,
+        SELLER,
       );
       expect(nonceNextMock).not.toHaveBeenCalledWith(
         expect.any(String),
-        SELLER,
+        ADMIN_PUBLIC_KEY,
       );
     });
 
-    it('cancelOrder allocates nonce for admin signer, not caller', async () => {
-      invokeContractMethodMock.mockResolvedValue({ transactionHash: 'txhash' });
-
-      await service.cancelOrder(1, SELLER);
+    it('prepareCancelOrder allocates nonce for caller, not admin signer', async () => {
+      await service.prepareCancelOrder(1, SELLER);
 
       expect(nonceNextMock).toHaveBeenCalledWith(
         expect.any(String),
-        ADMIN_PUBLIC_KEY,
+        SELLER,
       );
       expect(nonceNextMock).not.toHaveBeenCalledWith(
         expect.any(String),
-        SELLER,
+        ADMIN_PUBLIC_KEY,
       );
     });
 
-    it('depositQuote allocates nonce for admin signer, not caller', async () => {
-      invokeContractMethodMock.mockResolvedValue({
-        transactionHash: 'abc123',
-        successful: true,
-      });
-      simulateCallMock.mockResolvedValue(nativeToScVal(BigInt(5000), { type: 'i128' }));
-
-      await service.depositQuote({ asset: 'USDC', amount: 1000 }, SELLER);
+    it('prepareDepositQuote allocates nonce for caller, not admin signer', async () => {
+      await service.prepareDepositQuote({ asset: 'USDC', amount: 1000 }, SELLER);
 
       expect(nonceNextMock).toHaveBeenCalledWith(
         expect.any(String),
-        ADMIN_PUBLIC_KEY,
+        SELLER,
       );
       expect(nonceNextMock).not.toHaveBeenCalledWith(
         expect.any(String),
-        SELLER,
+        ADMIN_PUBLIC_KEY,
       );
     });
 
-    it('withdrawQuote allocates nonce for admin signer, not caller', async () => {
-      invokeContractMethodMock.mockResolvedValue({
-        transactionHash: 'def456',
-        successful: true,
-      });
-      simulateCallMock.mockResolvedValue(nativeToScVal(BigInt(3000), { type: 'i128' }));
-
-      await service.withdrawQuote({ asset: 'XLM', amount: 500 }, SELLER);
+    it('prepareWithdrawQuote allocates nonce for caller, not admin signer', async () => {
+      await service.prepareWithdrawQuote({ asset: 'XLM', amount: 500 }, SELLER);
 
       expect(nonceNextMock).toHaveBeenCalledWith(
         expect.any(String),
-        ADMIN_PUBLIC_KEY,
+        SELLER,
       );
       expect(nonceNextMock).not.toHaveBeenCalledWith(
         expect.any(String),
-        SELLER,
+        ADMIN_PUBLIC_KEY,
       );
     });
 
-    it('buyBondTokens re-syncs nonce for admin signer on failure', async () => {
+    it('buyBondTokens re-syncs nonce for buyer on failure', async () => {
       jest.spyOn(service, 'getOrder').mockResolvedValue(STUB_ORDER);
       jest.spyOn(service, 'getQuoteBalance').mockResolvedValue({
         address: SELLER,
         asset: 'USDC',
         balance: 1_000,
       });
-      invokeContractMethodMock.mockRejectedValue(
+      submitSignedTransactionMock.mockRejectedValue(
         new Error('Transaction simulation failed: Error(Contract, #12) (contract error code 12)'),
       );
 
-      const dto = { orderId: 1, maxPrice: 100, amount: 100 };
+      const dto = { orderId: 1, maxPrice: 100, amount: 100, signedTxXdr: 'SIGNED_XDR' };
       await service.buyBondTokens(dto, SELLER).catch(() => undefined);
 
       expect(nonceSyncMock).toHaveBeenCalledWith(
         expect.any(String),
-        ADMIN_PUBLIC_KEY,
+        SELLER,
       );
     });
   });
@@ -692,9 +775,9 @@ describe('DexService', () => {
   // ---------------------------------------------------------------------------
 
   describe('argument order regression', () => {
-    /** Extract the args array (4th element) from the last invokeContractMethod call */
+    /** Extract the args array (4th element) from the last prepareTransaction call */
     function getLastArgs(): any[] {
-      return invokeContractMethodMock.mock.calls[invokeContractMethodMock.mock.calls.length - 1][3];
+      return prepareTransactionMock.mock.calls[prepareTransactionMock.mock.calls.length - 1][3];
     }
 
     it('execute_purchase sends [buyer, order_id, max_price, amount]', async () => {
@@ -704,15 +787,11 @@ describe('DexService', () => {
         asset: 'USDC',
         balance: 10_000,
       });
-      invokeContractMethodMock.mockResolvedValue({
-        result: nativeToScVal(true),
-        transactionHash: 'txhash',
-        successful: true,
-      });
+      prepareTransactionMock.mockResolvedValue({ xdr: 'UNSIGNED_XDR', nonce: 0 });
 
       const BUYER_ADDR = ADMIN_PUBLIC_KEY;
       const dto = { orderId: 1, maxPrice: 15, amount: 50 };
-      await service.buyBondTokens(dto, BUYER_ADDR);
+      await service.prepareBuyBondTokens(dto, BUYER_ADDR);
 
       const args = getLastArgs();
       expect(args).toHaveLength(4);
@@ -732,13 +811,9 @@ describe('DexService', () => {
     });
 
     it('deposit_quote sends [caller, quote_asset, amount]', async () => {
-      invokeContractMethodMock.mockResolvedValue({
-        transactionHash: 'abc123',
-        successful: true,
-      });
-      simulateCallMock.mockResolvedValue(nativeToScVal(BigInt(5000), { type: 'i128' }));
+      prepareTransactionMock.mockResolvedValue({ xdr: 'UNSIGNED_XDR', nonce: 0 });
 
-      await service.depositQuote({ asset: 'USDC', amount: 2000 }, SELLER);
+      await service.prepareDepositQuote({ asset: 'USDC', amount: 2000 }, SELLER);
 
       const args = getLastArgs();
       expect(args).toHaveLength(3);
@@ -755,13 +830,9 @@ describe('DexService', () => {
     });
 
     it('withdraw_quote sends [caller, quote_asset, amount]', async () => {
-      invokeContractMethodMock.mockResolvedValue({
-        transactionHash: 'def456',
-        successful: true,
-      });
-      simulateCallMock.mockResolvedValue(nativeToScVal(BigInt(3000), { type: 'i128' }));
+      prepareTransactionMock.mockResolvedValue({ xdr: 'UNSIGNED_XDR', nonce: 0 });
 
-      await service.withdrawQuote({ asset: 'XLM', amount: 1500 }, SELLER);
+      await service.prepareWithdrawQuote({ asset: 'XLM', amount: 1500 }, SELLER);
 
       const args = getLastArgs();
       expect(args).toHaveLength(3);
@@ -775,6 +846,55 @@ describe('DexService', () => {
 
       // args[2] = amount (i128)
       expect(scValToNative(args[2])).toBe(BigInt(1500));
+    });
+
+    it('list_bond_tokens sends [seller, bond_id, amount, price_per_token, quote_asset, expires_after_seconds]', async () => {
+      prepareTransactionMock.mockResolvedValue({ xdr: 'UNSIGNED_XDR', nonce: 0 });
+
+      const dto: PrepareListBondDto = {
+        bondId: 42,
+        amount: 777,
+        pricePerToken: 33,
+        quoteAsset: 'XLM',
+        expiresAfterSeconds: 9001,
+      };
+      await service.prepareListBondTokens(dto, SELLER);
+
+      const args = getLastArgs();
+      expect(args).toHaveLength(6);
+
+      // args[0] = seller (Address)
+      expect(scValToNative(args[0]) as string).toBe(SELLER);
+
+      // args[1] = bond_id (u64)
+      expect(scValToNative(args[1])).toBe(BigInt(42));
+
+      // args[2] = amount (i128) — must come BEFORE price_per_token
+      expect(scValToNative(args[2])).toBe(BigInt(777));
+
+      // args[3] = price_per_token (i128) — must come AFTER amount
+      expect(scValToNative(args[3])).toBe(BigInt(33));
+
+      // args[4] = quote_asset (symbol)
+      expect(scValToNative(args[4])).toBe('XLM');
+
+      // args[5] = expires_after_seconds (u64)
+      expect(scValToNative(args[5])).toBe(BigInt(9001));
+    });
+
+    it('cancel_listing sends [caller, order_id]', async () => {
+      prepareTransactionMock.mockResolvedValue({ xdr: 'UNSIGNED_XDR', nonce: 0 });
+
+      await service.prepareCancelOrder(17, SELLER);
+
+      const args = getLastArgs();
+      expect(args).toHaveLength(2);
+
+      // args[0] = caller (Address)
+      expect(scValToNative(args[0]) as string).toBe(SELLER);
+
+      // args[1] = order_id (u64)
+      expect(scValToNative(args[1])).toBe(BigInt(17));
     });
   });
 
@@ -827,14 +947,14 @@ describe('DexService', () => {
         asset: 'USDC',
         balance: 1_000,
       });
-      invokeContractMethodMock.mockResolvedValue({
+      submitSignedTransactionMock.mockResolvedValue({
         result: nativeToScVal(true),
         transactionHash: 'txhash',
         successful: true,
       });
       const invalidateSpy = jest.spyOn(service as any, 'invalidateOrderCaches');
 
-      const dto = { orderId: 1, maxPrice: 100, amount: 100 };
+      const dto = { orderId: 1, maxPrice: 100, amount: 100, signedTxXdr: 'SIGNED_XDR' };
       await service.buyBondTokens(dto, SELLER);
 
       expect(invalidateSpy).toHaveBeenCalledWith(1);
@@ -845,16 +965,16 @@ describe('DexService', () => {
     });
 
     it('cancelOrder invalidates caches for the cancelled order', async () => {
-      invokeContractMethodMock.mockResolvedValue({ transactionHash: 'txhash' });
+      submitSignedTransactionMock.mockResolvedValue({ transactionHash: 'txhash' });
       const invalidateSpy = jest.spyOn(service as any, 'invalidateOrderCaches');
 
-      await service.cancelOrder(3, SELLER);
+      await service.cancelOrder(3, { signedTxXdr: 'SIGNED_XDR' }, SELLER);
 
       expect(invalidateSpy).toHaveBeenCalledWith(3);
     });
 
     it('listBondTokens invalidates caches for the newly created order', async () => {
-      invokeContractMethodMock.mockResolvedValue({
+      submitSignedTransactionMock.mockResolvedValue({
         result: nativeToScVal(BigInt(11), { type: 'u64' }),
         transactionHash: 'txhash',
         successful: true,
@@ -867,10 +987,231 @@ describe('DexService', () => {
         amount: 100,
         pricePerToken: 10,
         quoteAsset: 'USDC',
+        signedTxXdr: 'SIGNED_XDR',
       };
       await service.listBondTokens(dto, SELLER);
 
       expect(invalidateSpy).toHaveBeenCalledWith(11);
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // listOrders — bounded scan, error classification, filter correctness
+  // ---------------------------------------------------------------------------
+
+  describe('listOrders', () => {
+    beforeEach(() => {
+      jest.clearAllMocks();
+      (redisMock.__store as Map<string, string>).clear();
+    });
+
+    /**
+     * Build a simulateCall mock that serves `count` orders (IDs 1..count) and
+     * then throws an OrderNotFound error on the next ID, mimicking the real
+     * contract's end-of-list signal.
+     * NOTE: use setupOrderSequenceViaDecode in most tests — this helper is kept
+     * only for reference and is not called directly.
+     */
+    function setupOrderSequence(count: number): void {
+      // This helper is superseded by setupOrderSequenceViaDecode.
+      // Kept only to avoid removing a function referenced in comments.
+      setupOrderSequenceViaDecode(count);
+    }
+
+    /**
+     * Simpler helper: spy on decodeOrder to skip ScVal encoding entirely,
+     * so tests can focus purely on listOrders control-flow behaviour.
+     *
+     * simulateCall returns a real (but dummy) ScVal so scValToNative() does not
+     * throw. decodeOrder is fully mocked and ignores its input; the order ID is
+     * tracked via the closure variable `nextId` that increments in lock-step
+     * with the simulateCall mock.
+     */
+    function setupOrderSequenceViaDecode(
+      count: number,
+      overridePerOrder?: (id: number) => Partial<OrderResponse>,
+    ): void {
+      let nextId = 0;
+
+      simulateCallMock.mockImplementation(async ({ args }: { args: any[] }) => {
+        const id = Number(scValToNative(args[0]));
+        if (id > count) {
+          throw new Error(`Error(Contract, #4) OrderNotFound`);
+        }
+        nextId = id;
+        // Return a real ScVal so scValToNative() in the service doesn't throw.
+        // decodeOrder is mocked below so its actual value is irrelevant.
+        return nativeToScVal(0, { type: 'u32' });
+      });
+
+      jest.spyOn(service as any, 'decodeOrder').mockImplementation(() => {
+        const id = nextId;
+        const base: OrderResponse = {
+          id,
+          seller: SELLER,
+          bondId: 1,
+          amount: 100,
+          pricePerToken: 10,
+          quoteAsset: 'USDC',
+          status: OrderStatus.Open,
+          createdAt: new Date(1700000000 * 1000).toISOString(),
+        };
+        return overridePerOrder ? { ...base, ...overridePerOrder(id) } : base;
+      });
+    }
+
+    it('returns at most `limit` orders even when many more exist', async () => {
+      setupOrderSequenceViaDecode(200);
+
+      const result = await service.listOrders(undefined, undefined, 1, 20);
+
+      expect(result.data).toHaveLength(20);
+      // Only 20 RPCs should have been issued (plus one more that hit the limit
+      // loop exit) — certainly not 200.
+      expect(simulateCallMock).toHaveBeenCalledTimes(20);
+      expect(result.meta.hasMore).toBe(true);
+    });
+
+    it('issues exactly `limit` simulateCall RPCs for a full page (no over-fetch)', async () => {
+      setupOrderSequenceViaDecode(500);
+
+      await service.listOrders(undefined, undefined, 1, 10);
+
+      expect(simulateCallMock).toHaveBeenCalledTimes(10);
+    });
+
+    it('sets hasMore=false when fewer than limit orders exist', async () => {
+      setupOrderSequenceViaDecode(3);
+
+      const result = await service.listOrders(undefined, undefined, 1, 20);
+
+      expect(result.data).toHaveLength(3);
+      expect(result.meta.hasMore).toBe(false);
+    });
+
+    it('throws instead of silently truncating on a non-OrderNotFound error mid-scan', async () => {
+      // Orders 1-5 succeed; order 6 throws a transient network error (not code 4).
+      let callCount = 0;
+      simulateCallMock.mockImplementation(async () => {
+        callCount++;
+        if (callCount === 6) {
+          throw new Error('network timeout contacting horizon');
+        }
+        // Return a real ScVal so scValToNative() doesn't throw; decodeOrder is mocked.
+        return nativeToScVal(callCount, { type: 'u32' });
+      });
+      jest.spyOn(service as any, 'decodeOrder').mockImplementation(() => ({
+        ...STUB_ORDER,
+        id: callCount,
+      }));
+
+      await expect(service.listOrders(undefined, undefined, 1, 20))
+        .rejects
+        .toThrow('network timeout contacting horizon');
+    });
+
+    it('treats an OrderNotFound error mid-list as end-of-list (ID gap / normal end)', async () => {
+      // Simulate 4 orders then an OrderNotFound — should return exactly 4, no throw.
+      setupOrderSequenceViaDecode(4);
+
+      const result = await service.listOrders(undefined, undefined, 1, 20);
+
+      expect(result.data).toHaveLength(4);
+      expect(result.meta.hasMore).toBe(false);
+      // No unhandled rejection
+    });
+
+    it('filters by bondId without counting non-matching orders against limit', async () => {
+      // 40 orders: odd IDs have bondId=1, even IDs have bondId=2
+      let nextId = 0;
+      simulateCallMock.mockImplementation(async ({ args }: { args: any[] }) => {
+        const id = Number(scValToNative(args[0]));
+        if (id > 40) throw new Error('Error(Contract, #4) OrderNotFound');
+        nextId = id;
+        return nativeToScVal(0, { type: 'u32' });
+      });
+      jest.spyOn(service as any, 'decodeOrder').mockImplementation(() => {
+        const id = nextId;
+        return {
+          ...STUB_ORDER,
+          id,
+          bondId: id % 2 === 0 ? 2 : 1,
+        } as OrderResponse;
+      });
+
+      const result = await service.listOrders(2, undefined, 1, 5);
+
+      // Only even IDs (bondId=2) should appear
+      expect(result.data).toHaveLength(5);
+      result.data.forEach((o) => expect(o.bondId).toBe(2));
+    });
+
+    it('filters by status correctly', async () => {
+      const statuses = [OrderStatus.Open, OrderStatus.Filled, OrderStatus.Open, OrderStatus.Cancelled, OrderStatus.Open];
+      let nextId = 0;
+      simulateCallMock.mockImplementation(async ({ args }: { args: any[] }) => {
+        const id = Number(scValToNative(args[0]));
+        if (id > statuses.length) throw new Error('Error(Contract, #4) OrderNotFound');
+        nextId = id;
+        return nativeToScVal(0, { type: 'u32' });
+      });
+      jest.spyOn(service as any, 'decodeOrder').mockImplementation(() => {
+        const id = nextId;
+        return { ...STUB_ORDER, id, status: statuses[id - 1] } as OrderResponse;
+      });
+
+      const result = await service.listOrders(undefined, OrderStatus.Open, 1, 20);
+
+      expect(result.data).toHaveLength(3);
+      result.data.forEach((o) => expect(o.status).toBe(OrderStatus.Open));
+    });
+
+    it('returns an empty page when no orders match the filter', async () => {
+      setupOrderSequenceViaDecode(5);
+
+      const result = await service.listOrders(999, undefined, 1, 20);
+
+      expect(result.data).toHaveLength(0);
+      expect(result.meta.hasMore).toBe(false);
+    });
+
+    it('serves subsequent pages by skipping earlier matches', async () => {
+      setupOrderSequenceViaDecode(10);
+
+      const page1 = await service.listOrders(undefined, undefined, 1, 3);
+      // Clear cache between calls so page2 isn't served from cache
+      (redisMock.__store as Map<string, string>).clear();
+      const page2 = await service.listOrders(undefined, undefined, 2, 3);
+
+      expect(page1.data.map((o) => o.id)).toEqual([1, 2, 3]);
+      expect(page2.data.map((o) => o.id)).toEqual([4, 5, 6]);
+    });
+
+    it('returns the cached result without issuing any simulateCall RPCs', async () => {
+      setupOrderSequenceViaDecode(5);
+
+      // Warm the cache
+      await service.listOrders(undefined, undefined, 1, 20);
+      const firstCallCount = simulateCallMock.mock.calls.length;
+      jest.clearAllMocks();
+
+      // Second call should hit cache
+      const result = await service.listOrders(undefined, undefined, 1, 20);
+
+      expect(simulateCallMock).not.toHaveBeenCalled();
+      expect(result.data).toHaveLength(firstCallCount < 5 ? firstCallCount : 5);
+    });
+
+    it('handles an empty order book (first ID throws OrderNotFound)', async () => {
+      simulateCallMock.mockRejectedValue(
+        new Error('Error(Contract, #4) OrderNotFound'),
+      );
+
+      const result = await service.listOrders(undefined, undefined, 1, 20);
+
+      expect(result.data).toHaveLength(0);
+      expect(result.meta.hasMore).toBe(false);
+      expect(simulateCallMock).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -886,21 +1227,21 @@ describe('DexService', () => {
       const getBalanceSpy = jest.spyOn(service, 'getQuoteBalance');
 
       // --- Step 1: Deposit 5000 USDC into escrow ---
-      invokeContractMethodMock.mockResolvedValue({
+      submitSignedTransactionMock.mockResolvedValue({
         transactionHash: 'deposit-tx',
         successful: true,
       });
       getBalanceSpy.mockResolvedValueOnce({ address: BUYER, asset: 'USDC', balance: 5000 });
 
       const depositResult = await service.depositQuote(
-        { asset: 'USDC', amount: 5000 },
+        { asset: 'USDC', amount: 5000, signedTxXdr: 'SIGNED_XDR' },
         BUYER,
       );
       expect(depositResult.balance).toBe(5000);
       expect(depositResult.transactionHash).toBe('deposit-tx');
 
       // --- Step 2: Seller lists 100 bond tokens at 10 USDC each ---
-      invokeContractMethodMock.mockResolvedValue({
+      submitSignedTransactionMock.mockResolvedValue({
         result: nativeToScVal(BigInt(1), { type: 'u64' }),
         transactionHash: 'list-tx',
         successful: true,
@@ -917,7 +1258,7 @@ describe('DexService', () => {
       });
 
       const listResult = await service.listBondTokens(
-        { bondId: 1, amount: 100, pricePerToken: 10, quoteAsset: 'USDC' },
+        { bondId: 1, amount: 100, pricePerToken: 10, quoteAsset: 'USDC', signedTxXdr: 'SIGNED_XDR' },
         SELLER,
       );
       expect(listResult.id).toBe(1);
@@ -937,25 +1278,24 @@ describe('DexService', () => {
       // Mock getQuoteBalance: buyer has 5000 USDC escrowed
       getBalanceSpy.mockResolvedValueOnce({ address: BUYER, asset: 'USDC', balance: 5000 });
 
-      invokeContractMethodMock.mockResolvedValue({
+      submitSignedTransactionMock.mockResolvedValue({
         result: nativeToScVal(true),
         transactionHash: 'buy-tx',
         successful: true,
       });
 
       const buyResult = await service.buyBondTokens(
-        { orderId: 1, amount: 30, maxPrice: 10 },
+        { orderId: 1, amount: 30, maxPrice: 10, signedTxXdr: 'SIGNED_XDR' },
         BUYER,
       );
       expect(buyResult.id).toBe(1);
 
       // Verify execute_purchase was called with the correct method
-      expect(invokeContractMethodMock).toHaveBeenCalledWith(
+      expect(submitSignedTransactionMock).toHaveBeenCalledWith(
+        'SIGNED_XDR',
         expect.any(String),
         'execute_purchase',
-        expect.any(String),
-        expect.any(Array),
-        0,
+        BUYER,
       );
 
       // --- Step 4: Verify buyer's balance decreased ---
@@ -971,14 +1311,14 @@ describe('DexService', () => {
       expect(sellerBalance.balance).toBe(300);
 
       // --- Step 6: Seller withdraws 300 USDC proceeds ---
-      invokeContractMethodMock.mockResolvedValue({
+      submitSignedTransactionMock.mockResolvedValue({
         transactionHash: 'withdraw-tx',
         successful: true,
       });
       getBalanceSpy.mockResolvedValueOnce({ address: SELLER, asset: 'USDC', balance: 0 });
 
       const withdrawResult = await service.withdrawQuote(
-        { asset: 'USDC', amount: 300 },
+        { asset: 'USDC', amount: 300, signedTxXdr: 'SIGNED_XDR' },
         SELLER,
       );
       expect(withdrawResult.balance).toBe(0);

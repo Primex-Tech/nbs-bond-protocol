@@ -15,6 +15,9 @@ import { WalletButtonComponent } from './shared/components/wallet-button/wallet-
           <a class="nav-link" routerLink="/projects">Projects</a>
           <a class="nav-link" routerLink="/bonds">Bonds</a>
           <a class="nav-link" routerLink="/marketplace">Marketplace</a>
+          <a class="nav-link" routerLink="/retirements">Retirements</a>
+          <a class="nav-link" routerLink="/governance">Governance</a>
+          <a class="nav-link" routerLink="/oracle">Oracle &amp; Admin</a>
         </nav>
         <app-wallet-button />
       </header>

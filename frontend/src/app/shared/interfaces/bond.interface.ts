@@ -35,6 +35,8 @@ export interface Order {
   pricePerToken: number;
   quoteAsset: QuoteAsset;
   status: 'Open' | 'PartiallyFilled' | 'Filled' | 'Cancelled' | 'Expired';
+  /** Unix timestamp in seconds (as returned by DEXRouter.Order on-chain). */
+  expiresAt: number;
   createdAt: string;
 }
 
@@ -94,6 +96,11 @@ export interface AccruedCreditsResponse {
 
 export interface SweepUndistributedResponse {
   bondId: number;
+  destination: string;
+  amount: number;
+  carbonAmount: number;
+  biodiversityAmount: number;
+  /** Alias of `amount` for clients that still read `swept`. */
   swept: number;
   transactionHash: string;
 }
@@ -148,4 +155,84 @@ export interface WithdrawQuoteDto {
   asset: QuoteAsset;
   amount: number;
   nonce?: number;
+}
+
+export interface PreparedTransaction {
+  xdr: string;
+  nonce: number;
+}
+
+export interface ClaimPrepareResponse {
+  xdr: string | null;
+  nonce: number | null;
+  bondId: number;
+  investorAddress: string;
+  credits: number;
+  transactionHash?: string;
+}
+
+export interface RetireCreditsDto {
+  bondId: number;
+  projectId: string;
+  periodIndex: number;
+  amount: number;
+  creditType: 'Carbon' | 'Biodiversity' | 'BlueCarbon';
+  certificateHash: string;
+}
+
+export interface RetireCreditsResult {
+  retirementId: number;
+  transactionHash: string;
+  holder: string;
+  bondId: number;
+  amount: number;
+}
+
+export interface RetirementCertificate {
+  retirementId: number;
+  holder: string;
+  bondId: number;
+  projectId: string;
+  vintageYear: number;
+  amount: number;
+  creditType: string;
+  certificateHash: string;
+  issuedAt: string;
+}
+
+export interface GovernanceConfig {
+  signers: string[];
+  threshold: number;
+  timelockSeconds: number;
+  proposalCount: number;
+  allowedCalls: { contract: string; functionName: string }[];
+}
+
+export interface GovernanceProposal {
+  id: number;
+  proposer: string;
+  target: string;
+  method: string;
+  description: string;
+  status: string;
+  approvalCount: number;
+  vetoCount: number;
+  createdAt: string;
+  expiresAt: string;
+}
+
+export interface OracleReport {
+  id: number;
+  projectId: string;
+  provider: string;
+  carbonSequesteredKg: number;
+  status: string;
+  submittedAt: string;
+}
+
+export interface OracleProviderInfo {
+  address: string;
+  name: string;
+  active: boolean;
+  healthStatus?: string;
 }

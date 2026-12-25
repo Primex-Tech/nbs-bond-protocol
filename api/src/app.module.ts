@@ -7,6 +7,9 @@ import { OracleModule } from './oracle/oracle.module';
 import { MarketplaceModule } from './marketplace/marketplace.module';
 import { AuthModule } from './auth/auth.module';
 import { StellarModule } from './stellar/stellar.module';
+import { RetirementsModule } from './retirements/retirements.module';
+import { GovernanceModule } from './governance/governance.module';
+import { DatabaseModule } from './database/database.module';
 import { Rfc7807ExceptionFilter } from './common/filters/rfc7807-exception.filter';
 import { RequestLoggingInterceptor } from './common/interceptors/request-logging.interceptor';
 
@@ -19,6 +22,9 @@ import { RequestLoggingInterceptor } from './common/interceptors/request-logging
     MarketplaceModule,
     AuthModule,
     StellarModule,
+    RetirementsModule,
+    GovernanceModule,
+    DatabaseModule,
   ],
   providers: [
     { provide: APP_FILTER, useClass: Rfc7807ExceptionFilter },

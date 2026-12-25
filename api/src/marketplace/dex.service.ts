@@ -3,14 +3,19 @@ import {
   BadRequestException,
   HttpException,
   HttpStatus,
+  Logger,
+  OnModuleDestroy,
+  Optional,
 } from '@nestjs/common';
-import { ContractService } from '../stellar/contract.service';
+import { ContractService, PreparedTransaction } from '../stellar/contract.service';
 import { StellarService } from '../stellar/stellar.service';
 import { NonceService } from '../common/services/nonce.service';
-import { ListBondDto } from './dto/list-bond.dto';
-import { BuyBondDto } from './dto/buy-bond.dto';
-import { DepositQuoteDto } from './dto/deposit-quote.dto';
-import { WithdrawQuoteDto } from './dto/withdraw-quote.dto';
+import { DatabaseService } from '../database/database.service';
+import { ListBondDto, PrepareListBondDto } from './dto/list-bond.dto';
+import { BuyBondDto, PrepareBuyBondDto } from './dto/buy-bond.dto';
+import { DepositQuoteDto, PrepareDepositQuoteDto } from './dto/deposit-quote.dto';
+import { WithdrawQuoteDto, PrepareWithdrawQuoteDto } from './dto/withdraw-quote.dto';
+import { CancelOrderDto } from './dto/cancel-order.dto';
 import {
   OrderResponse,
   OrderStatus,
@@ -41,13 +46,15 @@ const DEX_ERROR_CODE = {
 } as const;
 
 @Injectable()
-export class DexService {
+export class DexService implements OnModuleDestroy {
+  private readonly logger = new Logger(DexService.name);
   private redis: RedisClientType;
 
   constructor(
     private readonly contractService: ContractService,
     private readonly stellarService: StellarService,
     private readonly nonceService: NonceService,
+    @Optional() private readonly db?: DatabaseService,
   ) {
     this.redis = createClient({ url: process.env.REDIS_URL || 'redis://localhost:6379' });
     this.redis.connect().catch(() => {});
@@ -58,58 +65,146 @@ export class DexService {
     status?: string,
     page = 1,
     limit = 20,
-  ): Promise<PaginatedResponse<OrderResponse>> {
+  ): Promise<PaginatedResponse<OrderResponse> & { meta: { hasMore?: boolean } }> {
     const cacheKey = `orders:${bondId || 'all'}:${status || 'all'}:${page}:${limit}`;
     const cached = await this.redis.get(cacheKey);
     if (cached) return JSON.parse(cached);
 
+    // Prefer indexed PostgreSQL orders when available, falling back to on-chain RPC scan.
+    if (this.db?.isEnabled()) {
+      try {
+        const clauses: string[] = [];
+        const params: unknown[] = [];
+        if (bondId !== undefined) {
+          params.push(bondId);
+          clauses.push(`bond_id = $${params.length}`);
+        }
+        if (status) {
+          params.push(status);
+          clauses.push(`status = $${params.length}`);
+        }
+        const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+        const countRes = await this.db.query<{ count: string }>(
+          `SELECT COUNT(*)::text AS count FROM indexed_orders ${where}`,
+          params,
+        );
+        const total = Number(countRes.rows[0]?.count ?? 0);
+        if (total > 0) {
+          const offset = (page - 1) * limit;
+          const rowsRes = await this.db.query<Record<string, unknown>>(
+            `SELECT id, seller, bond_id, amount, price_per_token, quote_asset, status, created_at
+             FROM indexed_orders ${where}
+             ORDER BY id ASC
+             LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+            [...params, limit, offset],
+          );
+          const dbOrders: OrderResponse[] = rowsRes.rows.map((r) => ({
+            id: Number(r.id),
+            seller: String(r.seller),
+            bondId: Number(r.bond_id),
+            amount: Number(r.amount),
+            pricePerToken: Number(r.price_per_token),
+            quoteAsset: String(r.quote_asset) as QuoteAsset,
+            status: String(r.status) as OrderStatus,
+            createdAt: new Date(String(r.created_at)).toISOString(),
+          }));
+          const dbResult = {
+            data: dbOrders,
+            meta: {
+              page,
+              limit,
+              total,
+              totalPages: Math.ceil(total / limit) || 1,
+              hasMore: offset + dbOrders.length < total,
+            },
+          };
+          await this.redis.setEx(cacheKey, 30, JSON.stringify(dbResult));
+          return dbResult;
+        }
+      } catch (err) {
+        this.logger.warn(
+          `Indexed order query failed, falling back to RPC: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+
+    // Skip the first (page-1)*limit matching orders, then collect `limit` more.
+    const skipCount = (page - 1) * limit;
+    let skipped = 0;
     const orders: OrderResponse[] = [];
     let index = 1;
 
-    while (true) {
+    while (orders.length < limit) {
+      let order: OrderResponse;
       try {
         const orderScVal = await this.contractService.simulateCall({
           contractAddress: DEX_ROUTER(),
           method: 'get_order',
           args: [nativeToScVal(BigInt(index), { type: 'u64' })],
         });
-        const order = this.decodeOrder(scValToNative(orderScVal) as any[]);
-
-        if (bondId && order.bondId !== bondId) {
-          index++;
-          continue;
+        order = this.decodeOrder(scValToNative(orderScVal) as any[]);
+      } catch (err) {
+        // OrderNotFound (code 4) is the legitimate end-of-list signal.
+        // Any other error is a real fault — surface it instead of silently
+        // truncating the listing.
+        if (this.isOrderNotFound(err)) {
+          break;
         }
-        if (status && order.status !== status) {
-          index++;
-          continue;
-        }
-
-        orders.push(order);
-        index++;
-      } catch {
-        break;
+        throw err;
       }
+
+      index++;
+
+      // Apply filters — unmatched orders don't count against the page quota.
+      if (bondId !== undefined && order.bondId !== bondId) continue;
+      if (status !== undefined && order.status !== status) continue;
+
+      // Skip orders belonging to earlier pages.
+      if (skipped < skipCount) {
+        skipped++;
+        continue;
+      }
+
+      orders.push(order);
     }
 
-    const start = (page - 1) * limit;
-    const paged = orders.slice(start, start + limit);
+    // hasMore is true when we filled the page and there may be more orders
+    // beyond index-1. We cannot know the exact total without get_order_count
+    // (#119), so we surface hasMore rather than a potentially-wrong total.
+    const hasMore = orders.length === limit;
 
     const result = {
-      data: paged,
-      meta: { page, limit, total: orders.length, totalPages: Math.ceil(orders.length / limit) || 1 },
+      data: orders,
+      meta: {
+        page,
+        limit,
+        total: orders.length,
+        totalPages: 1,
+        hasMore,
+      },
     };
 
     await this.redis.setEx(cacheKey, 30, JSON.stringify(result));
     return result;
   }
 
-  async listBondTokens(dto: ListBondDto, sellerAddress: string): Promise<OrderResponse> {
-    const adminSecret = this.getAdminSecret();
-    const adminPublicKey = this.getAdminPublicKey();
-    const nonce = await this.nonceService.next(DEX_ROUTER(), adminPublicKey);
+  /** Returns true when the thrown error is an on-chain OrderNotFound (code 4). */
+  private isOrderNotFound(err: unknown): boolean {
+    const message = err instanceof Error ? err.message : String(err);
+    const match = message.match(/#(\d+)/) ?? message.match(/Error\(-(\d+)/);
+    const code = match ? Number(match[1]) : undefined;
+    return code === DEX_ERROR_CODE.OrderNotFound;
+  }
 
-    const { result } = await this.contractService.invokeContractMethod(
-      DEX_ROUTER(), 'list_bond_tokens', adminSecret,
+  async prepareListBondTokens(
+    dto: PrepareListBondDto,
+    sellerAddress: string,
+  ): Promise<PreparedTransaction> {
+    const nonce = await this.nonceService.next(DEX_ROUTER(), sellerAddress);
+    return this.contractService.prepareTransaction(
+      DEX_ROUTER(),
+      'list_bond_tokens',
+      sellerAddress,
       [
         Address.fromString(sellerAddress).toScVal(),
         nativeToScVal(BigInt(dto.bondId), { type: 'u64' }),
@@ -120,10 +215,49 @@ export class DexService {
       ],
       nonce,
     );
+  }
+
+  async listBondTokens(dto: ListBondDto, sellerAddress: string): Promise<OrderResponse> {
+    const { result } = await this.contractService.submitSignedTransaction(
+      dto.signedTxXdr,
+      DEX_ROUTER(),
+      'list_bond_tokens',
+      sellerAddress,
+    );
 
     const orderId = Number(scValToNative(result));
     await this.invalidateOrderCaches(orderId);
     return this.getOrder(orderId);
+  }
+
+  async prepareBuyBondTokens(
+    dto: PrepareBuyBondDto,
+    buyerAddress: string,
+  ): Promise<PreparedTransaction> {
+    const order = await this.getOrder(dto.orderId);
+    const proceeds = order.pricePerToken * dto.amount;
+
+    const escrowed = await this.getQuoteBalance(buyerAddress, order.quoteAsset);
+    if (escrowed.balance < proceeds) {
+      throw new BadRequestException(
+        `Insufficient escrowed ${order.quoteAsset}: required ${proceeds}, escrowed ${escrowed.balance}. ` +
+        'Call POST /marketplace/deposit before purchasing.',
+      );
+    }
+
+    const nonce = await this.nonceService.next(DEX_ROUTER(), buyerAddress);
+    return this.contractService.prepareTransaction(
+      DEX_ROUTER(),
+      'execute_purchase',
+      buyerAddress,
+      [
+        Address.fromString(buyerAddress).toScVal(),
+        nativeToScVal(BigInt(dto.orderId), { type: 'u64' }),
+        nativeToScVal(BigInt(dto.maxPrice), { type: 'i128' }),
+        nativeToScVal(BigInt(dto.amount), { type: 'i128' }),
+      ],
+      nonce,
+    );
   }
 
   async buyBondTokens(dto: BuyBondDto, buyerAddress: string): Promise<OrderResponse> {
@@ -138,28 +272,15 @@ export class DexService {
       );
     }
 
-    const adminSecret = this.getAdminSecret();
-    const adminPublicKey = this.getAdminPublicKey();
-    const nonce = await this.nonceService.next(DEX_ROUTER(), adminPublicKey);
-
     try {
-      await this.contractService.invokeContractMethod(
-        DEX_ROUTER(), 'execute_purchase', adminSecret,
-        [
-          Address.fromString(buyerAddress).toScVal(),
-          nativeToScVal(BigInt(dto.orderId), { type: 'u64' }),
-          nativeToScVal(BigInt(dto.maxPrice), { type: 'i128' }),
-          nativeToScVal(BigInt(dto.amount), { type: 'i128' }),
-        ],
-        nonce,
+      await this.contractService.submitSignedTransaction(
+        dto.signedTxXdr,
+        DEX_ROUTER(),
+        'execute_purchase',
+        buyerAddress,
       );
     } catch (error) {
-      // The buy attempt consumed one API-managed nonce slot before failing.
-      // Soroban transactions are atomic, so the on-chain nonce and the escrow
-      // bookkeeping were rolled back with the frame — re-sync the nonce mirror
-      // from the chain so the buyer can simply retry the purchase instead of
-      // hitting InvalidNonce on the next attempt.
-      await this.nonceService.sync(DEX_ROUTER(), adminPublicKey).catch(() => undefined);
+      await this.nonceService.sync(DEX_ROUTER(), buyerAddress).catch(() => undefined);
       throw this.mapDexError(error);
     }
 
@@ -167,18 +288,33 @@ export class DexService {
     return this.getOrder(dto.orderId);
   }
 
-  async cancelOrder(orderId: number, callerAddress: string): Promise<void> {
-    const adminSecret = this.getAdminSecret();
-    const adminPublicKey = this.getAdminPublicKey();
-    const nonce = await this.nonceService.next(DEX_ROUTER(), adminPublicKey);
-
-    await this.contractService.invokeContractMethod(
-      DEX_ROUTER(), 'cancel_listing', adminSecret,
+  async prepareCancelOrder(
+    orderId: number,
+    callerAddress: string,
+  ): Promise<PreparedTransaction> {
+    const nonce = await this.nonceService.next(DEX_ROUTER(), callerAddress);
+    return this.contractService.prepareTransaction(
+      DEX_ROUTER(),
+      'cancel_listing',
+      callerAddress,
       [
         Address.fromString(callerAddress).toScVal(),
         nativeToScVal(BigInt(orderId), { type: 'u64' }),
       ],
       nonce,
+    );
+  }
+
+  async cancelOrder(
+    orderId: number,
+    dto: CancelOrderDto,
+    callerAddress: string,
+  ): Promise<void> {
+    await this.contractService.submitSignedTransaction(
+      dto.signedTxXdr,
+      DEX_ROUTER(),
+      'cancel_listing',
+      callerAddress,
     );
 
     await this.invalidateOrderCaches(orderId);
@@ -253,16 +389,15 @@ export class DexService {
     return { address, asset, balance };
   }
 
-  async depositQuote(
-    dto: DepositQuoteDto,
+  async prepareDepositQuote(
+    dto: PrepareDepositQuoteDto,
     callerAddress: string,
-  ): Promise<QuoteTransactionResponse> {
-    const adminSecret = this.getAdminSecret();
-    const adminPublicKey = this.getAdminPublicKey();
-    const nonce = await this.nonceService.next(DEX_ROUTER(), adminPublicKey);
-
-    const { transactionHash } = await this.contractService.invokeContractMethod(
-      DEX_ROUTER(), 'deposit_quote', adminSecret,
+  ): Promise<PreparedTransaction> {
+    const nonce = await this.nonceService.next(DEX_ROUTER(), callerAddress);
+    return this.contractService.prepareTransaction(
+      DEX_ROUTER(),
+      'deposit_quote',
+      callerAddress,
       [
         Address.fromString(callerAddress).toScVal(),
         nativeToScVal(dto.asset, { type: 'symbol' }),
@@ -270,28 +405,51 @@ export class DexService {
       ],
       nonce,
     );
+  }
+
+  async depositQuote(
+    dto: DepositQuoteDto,
+    callerAddress: string,
+  ): Promise<QuoteTransactionResponse> {
+    const { transactionHash } = await this.contractService.submitSignedTransaction(
+      dto.signedTxXdr,
+      DEX_ROUTER(),
+      'deposit_quote',
+      callerAddress,
+    );
 
     const { balance } = await this.getQuoteBalance(callerAddress, dto.asset);
 
     return { address: callerAddress, asset: dto.asset, amount: dto.amount, balance, transactionHash };
   }
 
-  async withdrawQuote(
-    dto: WithdrawQuoteDto,
+  async prepareWithdrawQuote(
+    dto: PrepareWithdrawQuoteDto,
     callerAddress: string,
-  ): Promise<QuoteTransactionResponse> {
-    const adminSecret = this.getAdminSecret();
-    const adminPublicKey = this.getAdminPublicKey();
-    const nonce = await this.nonceService.next(DEX_ROUTER(), adminPublicKey);
-
-    const { transactionHash } = await this.contractService.invokeContractMethod(
-      DEX_ROUTER(), 'withdraw_quote', adminSecret,
+  ): Promise<PreparedTransaction> {
+    const nonce = await this.nonceService.next(DEX_ROUTER(), callerAddress);
+    return this.contractService.prepareTransaction(
+      DEX_ROUTER(),
+      'withdraw_quote',
+      callerAddress,
       [
         Address.fromString(callerAddress).toScVal(),
         nativeToScVal(dto.asset, { type: 'symbol' }),
         nativeToScVal(BigInt(dto.amount), { type: 'i128' }),
       ],
       nonce,
+    );
+  }
+
+  async withdrawQuote(
+    dto: WithdrawQuoteDto,
+    callerAddress: string,
+  ): Promise<QuoteTransactionResponse> {
+    const { transactionHash } = await this.contractService.submitSignedTransaction(
+      dto.signedTxXdr,
+      DEX_ROUTER(),
+      'withdraw_quote',
+      callerAddress,
     );
 
     const { balance } = await this.getQuoteBalance(callerAddress, dto.asset);
@@ -366,5 +524,22 @@ export class DexService {
     }
 
     return new BadRequestException(message);
+  }
+
+  async onModuleDestroy(): Promise<void> {
+    try {
+      if (this.redis.isReady) {
+        await this.redis.quit();
+        this.logger.log('DexService: Redis connection closed gracefully');
+      } else if (this.redis.isOpen) {
+        // The connection never reached the ready state (e.g. Redis was
+        // unavailable on startup); quit() would hang waiting for a reply.
+        this.redis.disconnect();
+      }
+    } catch (error) {
+      this.logger.warn(
+        `DexService: error closing Redis connection: ${error?.message ?? error}`,
+      );
+    }
   }
 }
