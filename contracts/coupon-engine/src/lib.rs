@@ -2467,10 +2467,12 @@ mod test {
         assert_eq!(t.client.get_undistributed_total(&bond_id), 1);
 
         // Simulate storage corruption: remove UndistributedTotal but keep the flag.
-        t._env
-            .storage()
-            .persistent()
-            .remove(&DataKey::UndistributedTotal(bond_id));
+        t._env.as_contract(&t.client.address, || {
+            t._env
+                .storage()
+                .persistent()
+                .remove(&DataKey::UndistributedTotal(bond_id));
+        });
 
         // Second distribution must fail because the flag is set but the value is gone.
         let report_id2 = submit_verified_report(
